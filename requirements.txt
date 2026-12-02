@@ -1,4 +1,5 @@
-fastapi
+fastapi>=0.103,<1
 uvicorn
-gunicorn
-syncedlyrics
+python-multipart>=0.0.18
+syncedlyrics>=1.0.1,<2
+faster-whisper>=1.2,<2
