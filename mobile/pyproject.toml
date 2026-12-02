@@ -1,0 +1,13 @@
+[project]
+name = "syncyolyrics"
+version = "0.2.0"
+dependencies = ["flet==0.86.5", "requests>=2.31,<3"]
+
+[tool.flet]
+product = "SyncYoLyrics"
+
+[tool.flet.app]
+path = "."
+
+[tool.flet.android.permission]
+"android.permission.INTERNET" = true
