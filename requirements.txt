@@ -3,3 +3,4 @@ uvicorn
 python-multipart>=0.0.18
 syncedlyrics>=1.0.1,<2
 faster-whisper>=1.2,<2
+gunicorn
