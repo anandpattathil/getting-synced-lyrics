@@ -1,16 +1,28 @@
 from functools import lru_cache
 import logging
+import os
+from threading import Lock
 from time import monotonic
 from urllib.parse import quote
 
 import syncedlyrics
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import Response
 
 from alignment import align
 
 app = FastAPI()
 logger = logging.getLogger("uvicorn.error")
+alignment_lock = Lock()
+
+
+def reserve_alignment():
+    if not alignment_lock.acquire(blocking=False):
+        raise HTTPException(503, "Another recording is being processed. Try again when it finishes.")
+    try:
+        yield
+    finally:
+        alignment_lock.release()
 
 
 @app.get("/")
@@ -47,14 +59,15 @@ def get_lyrics(query: str):
 
 @lru_cache(maxsize=1)
 def speech_model():
-    logger.info("Loading Whisper base model; first use may download the model")
+    model_name = os.getenv("WHISPER_MODEL", "tiny")
+    logger.info("Loading Whisper %s model; first use may download the model", model_name)
     from faster_whisper import WhisperModel
-    model = WhisperModel("base", device="cpu", compute_type="int8")
+    model = WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=1, num_workers=1)
     logger.info("Whisper model ready")
     return model
 
 
-@app.post("/align")
+@app.post("/align", dependencies=[Depends(reserve_alignment)])
 def align_lyrics(audio: UploadFile = File(...), query: str = Form(""), lrc: UploadFile = File(None)):
     started = monotonic()
     logger.info("Alignment request received; MP3 upload parsed")
@@ -74,7 +87,10 @@ def align_lyrics(audio: UploadFile = File(...), query: str = Form(""), lrc: Uplo
         raise HTTPException(503, "The server could not load Whisper. Check installation and model download.") from exc
     try:
         logger.info("Decoding audio and detecting language")
-        segments, info = model.transcribe(audio.file, word_timestamps=True, condition_on_previous_text=False)
+        segments, info = model.transcribe(
+            audio.file, word_timestamps=True, condition_on_previous_text=False,
+            beam_size=1, best_of=1, temperature=0.0,
+        )
         logger.info("Transcribing %.1f seconds of audio", info.duration)
         words = []
         for segment in segments:
