@@ -4,6 +4,7 @@ import os
 from threading import Lock
 from time import monotonic
 from urllib.parse import quote
+from uuid import uuid4
 
 import syncedlyrics
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
@@ -14,6 +15,23 @@ from alignment import align
 app = FastAPI()
 logger = logging.getLogger("uvicorn.error")
 alignment_lock = Lock()
+
+
+@app.middleware("http")
+async def log_request(request, call_next):
+    request_id = uuid4().hex[:8]
+    started = monotonic()
+    logger.info("Request %s started: %s %s; content-length=%s",
+                request_id, request.method, request.url.path,
+                request.headers.get("content-length", "unknown"))
+    try:
+        response = await call_next(request)
+    except Exception:
+        logger.exception("Request %s failed after %.1f seconds", request_id, monotonic() - started)
+        raise
+    logger.info("Request %s returned %d after %.1f seconds",
+                request_id, response.status_code, monotonic() - started)
+    return response
 
 
 def reserve_alignment():
@@ -27,7 +45,8 @@ def reserve_alignment():
 
 @app.get("/")
 def home():
-    return {"status": "Lyrics API is live. Go to /docs to test endpoints."}
+    return {"status": "Lyrics API is live. Go to /docs to test endpoints.",
+            "revision": "upload-diagnostics-v1"}
 
 
 def lookup(query):
