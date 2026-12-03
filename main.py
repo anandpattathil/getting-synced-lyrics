@@ -1,4 +1,6 @@
 from functools import lru_cache
+import logging
+from time import monotonic
 from urllib.parse import quote
 
 import syncedlyrics
@@ -8,6 +10,7 @@ from fastapi.responses import Response
 from alignment import align
 
 app = FastAPI()
+logger = logging.getLogger("uvicorn.error")
 
 
 @app.get("/")
@@ -16,12 +19,16 @@ def home():
 
 
 def lookup(query):
+    logger.info("Searching for synchronized lyrics")
     try:
         lyrics = syncedlyrics.search(query, synced_only=True)
     except Exception as exc:
+        logger.exception("Lyrics search failed")
         raise HTTPException(502, "The lyrics service could not complete the search.") from exc
     if not lyrics:
+        logger.info("Lyrics search returned no matches")
         raise HTTPException(404, "Synced lyrics not found. Try including the artist name.")
+    logger.info("Lyrics search completed")
     return lyrics
 
 
@@ -40,12 +47,17 @@ def get_lyrics(query: str):
 
 @lru_cache(maxsize=1)
 def speech_model():
+    logger.info("Loading Whisper base model; first use may download the model")
     from faster_whisper import WhisperModel
-    return WhisperModel("base", device="cpu", compute_type="int8")
+    model = WhisperModel("base", device="cpu", compute_type="int8")
+    logger.info("Whisper model ready")
+    return model
 
 
 @app.post("/align")
 def align_lyrics(audio: UploadFile = File(...), query: str = Form(""), lrc: UploadFile = File(None)):
+    started = monotonic()
+    logger.info("Alignment request received; MP3 upload parsed")
     if lrc is not None:
         try:
             source = lrc.file.read().decode("utf-8-sig")
@@ -58,15 +70,27 @@ def align_lyrics(audio: UploadFile = File(...), query: str = Form(""), lrc: Uplo
     try:
         model = speech_model()
     except Exception as exc:
+        logger.exception("Whisper model loading failed")
         raise HTTPException(503, "The server could not load Whisper. Check installation and model download.") from exc
     try:
-        segments, _ = model.transcribe(audio.file, word_timestamps=True, condition_on_previous_text=False)
-        words = ((w.word, w.start) for segment in segments for w in (segment.words or []))
+        logger.info("Decoding audio and detecting language")
+        segments, info = model.transcribe(audio.file, word_timestamps=True, condition_on_previous_text=False)
+        logger.info("Transcribing %.1f seconds of audio", info.duration)
+        words = []
+        for segment in segments:
+            words.extend((w.word, w.start) for w in (segment.words or []))
+            logger.info("Transcribed through %.1f seconds of audio; elapsed %.1f seconds",
+                        segment.end, monotonic() - started)
+        logger.info("Transcription complete; estimating lyric timing shift")
         result, shift, matches = align(source, words)
     except ValueError as exc:
+        logger.warning("Alignment could not complete: %s", exc)
         raise HTTPException(422, str(exc)) from exc
     except Exception as exc:
+        logger.exception("Audio transcription failed")
         raise HTTPException(422, "Could not transcribe this recording. Check that the MP3 plays correctly.") from exc
+    logger.info("Alignment finished in %.1f seconds; shift %d ms from %d matching lines",
+                monotonic() - started, shift, matches)
     return download(result, query or (audio.filename or "lyrics").rsplit(".", 1)[0], "lrc", {
         "X-Timing-Shift-Ms": str(shift), "X-Matched-Lines": str(matches),
     })
