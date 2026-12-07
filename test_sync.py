@@ -155,7 +155,29 @@ class AppTests(unittest.TestCase):
             picker.saved = kwargs
             return "/Download/song.lrc"
         async def immediate(function, *args, **kwargs):
+            self.assertTrue(progress_card.visible)
+            self.assertIsNone(progress_bar.value)
+            self.assertTrue(submit.disabled)
             return function(*args, **kwargs)
+        timer = Mock()
+
+        def start_timer(coroutine):
+            coroutine.close()
+            return timer
+
+        def find_control(control, key):
+            if getattr(control, "key", None) == key:
+                return control
+            children = [*getattr(control, "controls", [])]
+            content = getattr(control, "content", None)
+            if isinstance(content, mobile.ft.Control):
+                children.append(content)
+            for child in children:
+                match = find_control(child, key)
+                if match is not None:
+                    return match
+            return None
+
         picker.pick_files = pick_files
         picker.save_file = save_file
         picker.saved = None
@@ -165,18 +187,27 @@ class AppTests(unittest.TestCase):
                         content=b"corrected lyrics")
         with patch.object(mobile.ft, "FilePicker", return_value=picker), \
                 patch.object(mobile.requests, "post", return_value=response), \
+                patch.object(mobile.asyncio, "create_task", side_effect=start_timer), \
                 patch.object(mobile.asyncio, "to_thread", immediate):
             mobile.main(page)
-            controls = page.add.call_args.args
-            controls[2].value = "Example song"
-            finish(controls[3].on_click(None))
-            finish(controls[6].on_click(None))
+            root = page.add.call_args.args[0]
+            progress_card = find_control(root, "progress_card")
+            progress_bar = find_control(root, "sync_progress")
+            submit = find_control(root, "submit")
+            save = find_control(root, "save_result")
+            find_control(root, "song_query").value = "Example song"
+            finish(find_control(root, "choose_audio").on_click(None))
+            self.assertFalse(progress_card.visible)
+            finish(submit.on_click(None))
+            self.assertFalse(progress_card.visible)
+            self.assertFalse(submit.disabled)
+            timer.cancel.assert_called_once()
             self.assertIsNone(picker.saved)
-            self.assertTrue(controls[8].visible)
-            self.assertIn("2 of 5", controls[7].value)
-            finish(controls[8].on_click(None))
+            self.assertTrue(save.visible)
+            self.assertIn("2 of 5", find_control(root, "result_detail").value)
+            finish(save.on_click(None))
             self.assertEqual(picker.saved["src_bytes"], b"corrected lyrics")
-            self.assertFalse(controls[8].visible)
+            self.assertFalse(save.visible)
 
 
 if __name__ == "__main__":
