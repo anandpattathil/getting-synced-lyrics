@@ -18,12 +18,43 @@ def main(page: ft.Page):
     picker = ft.FilePicker()
     page.services.append(picker)
     selected = {}
+    pending = {}
+
+    def clear_result(e=None):
+        pending.clear()
+        save_button.visible = False
+        status.value = ""
+
+    def song_changed(e):
+        clear_result()
+        page.update()
+
+    song.on_change = song_changed
+
+    async def save_result(e):
+        result = dict(pending)
+        if not result:
+            return
+        save_button.disabled = True
+        page.update()
+        try:
+            saved = await picker.save_file(file_name=result["filename"], src_bytes=result["content"])
+            status.value = ("Saved. " if saved else "Save dialog closed. ") + result["summary"]
+            if saved:
+                pending.clear()
+                save_button.visible = False
+        except Exception as err:
+            status.value = f"Could not save the file: {err}"
+        finally:
+            save_button.disabled = False
+            page.update()
 
     async def choose(kind):
         files = await picker.pick_files(
             file_type=ft.FilePickerFileType.CUSTOM, allowed_extensions=[kind], with_data=True
         )
         if files:
+            clear_result()
             selected[kind] = files[0]
             buttons[kind].content = files[0].name
             status.value = ""
@@ -49,7 +80,9 @@ def main(page: ft.Page):
         elif not query and not lyrics:
             status.value = "Enter the song and artist, or choose an MP3 and its LRC."
         else:
-            submit.disabled = True
+            clear_result()
+            for control in busy_controls:
+                control.disabled = True
             status.value = "Matching lyrics to the recording…" if audio else "Searching for synced lyrics…"
             page.update()
             try:
@@ -57,7 +90,8 @@ def main(page: ft.Page):
                     files = {"audio": (audio.name, audio.bytes, "audio/mpeg")}
                     if lyrics:
                         files["lrc"] = (lyrics.name, lyrics.bytes, "text/plain")
-                    response = await asyncio.to_thread(requests.post, ALIGN_URL, data={"query": query},
+                    response = await asyncio.to_thread(requests.post, ALIGN_URL,
+                                                       data={"query": query, "allow_tentative": "true"},
                                                        files=files, timeout=(10, 900))
                 else:
                     response = await asyncio.to_thread(requests.get, DOWNLOAD_URL,
@@ -68,8 +102,22 @@ def main(page: ft.Page):
                 filename = stem + (".aligned.lrc" if audio else ".txt")
                 if audio:
                     shift = int(response.headers["X-Timing-Shift-Ms"]) / 1000
-                    saved = await picker.save_file(file_name=filename, src_bytes=response.content)
-                    status.value = f"Saved with a {shift:+.2f} s timing shift." if saved else "Save dialog closed."
+                    confidence = response.headers.get("X-Alignment-Confidence", "unknown")
+                    matches = response.headers.get("X-Matched-Lines", "?")
+                    candidates = response.headers.get("X-Candidate-Lines", "?")
+                    summary = (f"Estimated shift {shift:+.2f} s. {confidence.capitalize()} confidence. "
+                               f"{matches} of {candidates} matched lines support this shift.")
+                    difference = response.headers.get("X-Duration-Difference-Seconds", "unknown")
+                    if difference != "unknown" and float(difference) > 2:
+                        summary += f" Closest LRCLIB track differs in duration by {difference} s."
+                    pending.update(filename=filename, content=response.content, summary=summary)
+                    save_button.content = "Save corrected LRC" if confidence == "high" else "Save tentative LRC"
+                    save_button.visible = True
+                    status.value = summary
+                    if confidence == "high":
+                        await save_result(None)
+                    else:
+                        status.value += " You can save this estimate and check it against the vocals."
                 else:
                     folder = Path("/sdcard/Download")
                     dest = (folder if folder.exists() else Path.cwd()) / filename
@@ -85,10 +133,12 @@ def main(page: ft.Page):
             except Exception as err:
                 status.value = str(err)
             finally:
-                submit.disabled = False
+                for control in busy_controls:
+                    control.disabled = False
         page.update()
 
     def clear_files(e):
+        clear_result()
         selected.clear()
         buttons["mp3"].content = "Choose MP3"
         buttons["lrc"].content = "Choose existing LRC (optional)"
@@ -96,7 +146,12 @@ def main(page: ft.Page):
         page.update()
 
     submit = ft.Button("Get lyrics", on_click=download_lyrics)
-    page.add(ft.Text("SyncYoLyrics", size=26, weight="bold"), ft.Text("Choose an MP3 to send it to the lyrics server for timing correction."), song, *buttons.values(), ft.TextButton("Clear selected files", on_click=clear_files), submit, status)
+    clear_button = ft.TextButton("Clear selected files", on_click=clear_files)
+    save_button = ft.Button("Save tentative LRC", on_click=save_result, visible=False)
+    busy_controls = [song, *buttons.values(), clear_button, submit]
+    page.add(ft.Text("SyncYoLyrics", size=26, weight="bold"),
+             ft.Text("Choose an MP3 to send it to the lyrics server for timing correction."),
+             song, *buttons.values(), clear_button, submit, status, save_button)
 
 
 if __name__ == "__main__":
