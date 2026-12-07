@@ -1,16 +1,17 @@
 from functools import lru_cache
 import logging
+import math
 import os
 from threading import Lock
 from time import monotonic
 from urllib.parse import quote
 from uuid import uuid4
 
-import syncedlyrics
+import requests
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import Response
 
-from alignment import align
+from alignment import LINE, estimate_alignment
 
 app = FastAPI()
 logger = logging.getLogger("uvicorn.error")
@@ -46,21 +47,56 @@ def reserve_alignment():
 @app.get("/")
 def home():
     return {"status": "Lyrics API is live. Go to /docs to test endpoints.",
-            "revision": "upload-diagnostics-v1"}
+            "revision": "offset-clusters-v2"}
 
 
-def lookup(query):
-    logger.info("Searching for synchronized lyrics")
+def lookup(query, duration=None):
+    logger.info("Searching LRCLIB; recording duration=%s", duration)
     try:
-        lyrics = syncedlyrics.search(query, synced_only=True)
-    except Exception as exc:
+        response = requests.get(
+            "https://lrclib.net/api/search", params={"q": query},
+            headers={"User-Agent": "SyncYoLyrics/0.2"}, timeout=(10, 30),
+        )
+        response.raise_for_status()
+        records = response.json()
+        if not isinstance(records, list):
+            raise ValueError("Unexpected LRCLIB response")
+        candidates = [item for item in records if isinstance(item, dict)
+                      and isinstance(item.get("syncedLyrics"), str)
+                      and LINE.search(item["syncedLyrics"])]
+    except (requests.RequestException, ValueError) as exc:
         logger.exception("Lyrics search failed")
         raise HTTPException(502, "The lyrics service could not complete the search.") from exc
-    if not lyrics:
+    if not candidates:
         logger.info("Lyrics search returned no matches")
         raise HTTPException(404, "Synced lyrics not found. Try including the artist name.")
-    logger.info("Lyrics search completed")
-    return lyrics
+    if duration is None:
+        return candidates[0]["syncedLyrics"], None
+    timed = [item for item in candidates if isinstance(item.get("duration"), (int, float))
+             and math.isfinite(item["duration"]) and item["duration"] > 0]
+    if not timed:
+        return candidates[0]["syncedLyrics"], None
+    best = min(timed, key=lambda item: abs(item["duration"] - duration))
+    difference = abs(best["duration"] - duration)
+    logger.info("Selected LRCLIB track %s; duration difference %.2f seconds", best.get("id"), difference)
+    return best["syncedLyrics"], difference
+
+
+def recording_duration(audio):
+    import av
+    try:
+        audio.file.seek(0)
+        with av.open(audio.file, mode="r") as container:
+            if not container.streams.audio:
+                raise ValueError("No audio stream")
+            duration = container.duration
+            seconds = duration / av.time_base if duration is not None else None
+        return seconds if seconds is not None and math.isfinite(seconds) and seconds > 0 else None
+    except Exception as exc:
+        logger.exception("Could not inspect recording")
+        raise HTTPException(422, "Could not read this audio file. Check that it plays correctly.") from exc
+    finally:
+        audio.file.seek(0)
 
 
 def download(text, name, extension, headers=None):
@@ -73,7 +109,8 @@ def download(text, name, extension, headers=None):
 
 @app.get("/download")
 def get_lyrics(query: str):
-    return download(lookup(query), query, "txt")
+    lyrics, _ = lookup(query)
+    return download(lyrics, query, "txt")
 
 
 @lru_cache(maxsize=1)
@@ -87,16 +124,19 @@ def speech_model():
 
 
 @app.post("/align", dependencies=[Depends(reserve_alignment)])
-def align_lyrics(audio: UploadFile = File(...), query: str = Form(""), lrc: UploadFile = File(None)):
+def align_lyrics(audio: UploadFile = File(...), query: str = Form(""),
+                 lrc: UploadFile = File(None), allow_tentative: bool = Form(False)):
     started = monotonic()
     logger.info("Alignment request received; MP3 upload parsed")
+    duration_difference = None
     if lrc is not None:
         try:
             source = lrc.file.read().decode("utf-8-sig")
         except UnicodeDecodeError as exc:
             raise HTTPException(422, "Save the LRC file as UTF-8 and try again.") from exc
     elif query.strip():
-        source = lookup(query.strip())
+        duration = recording_duration(audio)
+        source, duration_difference = lookup(query.strip(), duration)
     else:
         raise HTTPException(422, "Provide a song name or an existing LRC file.")
     try:
@@ -117,15 +157,22 @@ def align_lyrics(audio: UploadFile = File(...), query: str = Form(""), lrc: Uplo
             logger.info("Transcribed through %.1f seconds of audio; elapsed %.1f seconds",
                         segment.end, monotonic() - started)
         logger.info("Transcription complete; estimating lyric timing shift")
-        result, shift, matches = align(source, words)
+        result = estimate_alignment(source, words)
     except ValueError as exc:
         logger.warning("Alignment could not complete: %s", exc)
         raise HTTPException(422, str(exc)) from exc
     except Exception as exc:
         logger.exception("Audio transcription failed")
         raise HTTPException(422, "Could not transcribe this recording. Check that the MP3 plays correctly.") from exc
-    logger.info("Alignment finished in %.1f seconds; shift %d ms from %d matching lines",
-                monotonic() - started, shift, matches)
-    return download(result, query or (audio.filename or "lyrics").rsplit(".", 1)[0], "lrc", {
-        "X-Timing-Shift-Ms": str(shift), "X-Matched-Lines": str(matches),
+    if duration_difference is not None and duration_difference > 2:
+        result.confidence = "low"
+    logger.info("Alignment finished in %.1f seconds; shift %d ms from %d lines; confidence %s",
+                monotonic() - started, result.shift_ms, result.matched_lines, result.confidence)
+    if result.confidence != "high" and not allow_tentative:
+        raise HTTPException(409, "A tentative offset was found. Update the app to review and save it.")
+    return download(result.text, query or (audio.filename or "lyrics").rsplit(".", 1)[0], "lrc", {
+        "X-Timing-Shift-Ms": str(result.shift_ms), "X-Matched-Lines": str(result.matched_lines),
+        "X-Candidate-Lines": str(result.candidate_lines), "X-Alignment-Confidence": result.confidence,
+        "X-Offset-Spread-Ms": str(result.spread_ms),
+        "X-Duration-Difference-Seconds": "unknown" if duration_difference is None else f"{duration_difference:.2f}",
     })
