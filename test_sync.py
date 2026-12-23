@@ -147,7 +147,7 @@ class ApiTests(unittest.TestCase):
 
 
 class AppTests(unittest.TestCase):
-    def test_tentative_result_is_saved_only_after_click(self):
+    def test_upload_timeout_allows_retry_and_tentative_save_requires_click(self):
         picker = Mock()
         async def pick_files(**kwargs):
             return [SimpleNamespace(name="song.mp3", bytes=b"audio")]
@@ -185,8 +185,11 @@ class AppTests(unittest.TestCase):
         response = Mock(headers={"X-Timing-Shift-Ms": "2000", "X-Matched-Lines": "2",
                                  "X-Candidate-Lines": "5", "X-Alignment-Confidence": "low"},
                         content=b"corrected lyrics")
+        upload_timeout = mobile.requests.ConnectionError(
+            "Connection aborted.", TimeoutError("The write operation timed out")
+        )
         with patch.object(mobile.ft, "FilePicker", return_value=picker), \
-                patch.object(mobile.requests, "post", return_value=response), \
+                patch.object(mobile.requests, "post", side_effect=[upload_timeout, response]) as post, \
                 patch.object(mobile.asyncio, "create_task", side_effect=start_timer), \
                 patch.object(mobile.asyncio, "to_thread", immediate):
             mobile.main(page)
@@ -198,6 +201,14 @@ class AppTests(unittest.TestCase):
             find_control(root, "song_query").value = "Example song"
             finish(find_control(root, "choose_audio").on_click(None))
             self.assertFalse(progress_card.visible)
+            finish(submit.on_click(None))
+            self.assertIn("MP3 upload timed out", find_control(root, "status").value)
+            self.assertFalse(progress_card.visible)
+            self.assertFalse(submit.disabled)
+            self.assertFalse(save.visible)
+            self.assertGreater(post.call_args.kwargs["timeout"][0], 10)
+            timer.cancel.assert_called_once()
+            timer.reset_mock()
             finish(submit.on_click(None))
             self.assertFalse(progress_card.visible)
             self.assertFalse(submit.disabled)
