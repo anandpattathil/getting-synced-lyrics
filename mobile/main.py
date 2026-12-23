@@ -8,6 +8,8 @@ import requests
 
 DOWNLOAD_URL = os.getenv("LYRICS_DOWNLOAD_URL", "https://syncyolyrics.onrender.com/download")
 ALIGN_URL = os.getenv("LYRICS_ALIGN_URL", "https://syncyolyrics.onrender.com/align")
+# Requests also uses the connection timeout while sending the multipart body.
+ALIGN_TIMEOUT = (120, 900)
 
 BACKGROUND = "#101522"
 SURFACE = "#192233"
@@ -37,7 +39,7 @@ def main(page: ft.Page):
     page.bgcolor = BACKGROUND
     page.scroll = ft.ScrollMode.AUTO
     page.padding = 0
-    status = ft.Text(color=MUTED, selectable=True)
+    status = ft.Text(key="status", color=MUTED, selectable=True)
     progress = ft.ProgressBar(key="sync_progress", color=MINT, bgcolor=BORDER)
     progress_label = ft.Text(color=TEXT, weight=ft.FontWeight.W_600, expand=True)
     elapsed_label = ft.Text(color=MUTED, size=12)
@@ -157,7 +159,7 @@ def main(page: ft.Page):
                         files["lrc"] = (lyrics.name, lyrics.bytes, "text/plain")
                     response = await asyncio.to_thread(requests.post, ALIGN_URL,
                                                        data={"query": query, "allow_tentative": "true"},
-                                                       files=files, timeout=(10, 900))
+                                                       files=files, timeout=ALIGN_TIMEOUT)
                 else:
                     response = await asyncio.to_thread(requests.get, DOWNLOAD_URL,
                                                        params={"query": query}, timeout=30)
@@ -201,8 +203,11 @@ def main(page: ft.Page):
             except requests.Timeout:
                 status.value = "The request timed out. Try again."
                 status.color = ERROR
-            except requests.ConnectionError:
-                status.value = f"Could not reach {ALIGN_URL if audio else DOWNLOAD_URL}. Check that the server is running."
+            except requests.ConnectionError as err:
+                if audio and "write operation timed out" in str(err).lower():
+                    status.value = "The MP3 upload timed out. Try a faster connection and tap Sync lyrics again."
+                else:
+                    status.value = "The connection failed. Check your internet connection and try again."
                 status.color = ERROR
             except Exception as err:
                 status.value = str(err)
