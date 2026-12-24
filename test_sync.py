@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 
 from fastapi import HTTPException, UploadFile
 
-from alignment import estimate_alignment
+from alignment import estimate_alignment, tokens
 import main
 from mobile import main as mobile
 
@@ -42,6 +42,36 @@ def finish(coroutine):
 
 
 class MatchingTests(unittest.TestCase):
+    def test_missing_opening_words_do_not_pull_times_back_across_a_pause(self):
+        words = [item for index, item in enumerate(transcript([2] * 6)) if index % 6]
+        result = estimate_alignment(lyrics(), words)
+        self.assertEqual(result.shift_ms, 2200)
+        self.assertNotEqual(result.confidence, "high")
+
+    def test_single_words_keep_adjacent_occurrences_but_stay_tentative(self):
+        source = "\n".join(f"[00:{time:02d}.00]ok" for time in TIMES)
+        result = estimate_alignment(source, [("ok", time + 1) for time in TIMES])
+        self.assertEqual(result.shift_ms, 1000)
+        self.assertEqual(result.matched_lines, 6)
+        self.assertEqual(result.confidence, "low")
+
+    def test_filler_words_do_not_outvote_matching_phrases(self):
+        source = lyrics() + "\n" + "\n".join(f"[00:{time:02d}.00]oh" for time in TIMES)
+        words = transcript([2] * 3) + [("oh", time + 5) for time in TIMES]
+        result = estimate_alignment(source, sorted(words, key=lambda item: item[1]))
+        self.assertEqual(result.shift_ms, 2000)
+        self.assertEqual(result.matched_lines, 3)
+
+    def test_vowel_marks_remain_part_of_the_word(self):
+        self.assertEqual(tokens("മഴ, കാറ്റ്"), ["മഴ", "കാറ്റ്"])
+        self.assertNotEqual(tokens("कल"), tokens("काल"))
+
+    def test_rare_word_can_be_missing_or_follow_an_insertion(self):
+        for replacement in ([], ["extra", "bright"]):
+            words = [(part, time) for word, time in transcript([2])
+                     for part in (replacement if word == "bright" else [word])]
+            self.assertEqual(estimate_alignment(lyrics(), words).shift_ms, 2000)
+
     def test_exact_positive_negative_and_zero_offsets(self):
         for shift in (-2, 0, 2):
             result = estimate_alignment(lyrics(), transcript([shift] * 6))
@@ -100,6 +130,69 @@ class MatchingTests(unittest.TestCase):
 
 
 class ApiTests(unittest.TestCase):
+    def test_invalid_lrc_fails_before_loading_whisper(self):
+        audio = UploadFile(filename="song.mp3", file=io.BytesIO())
+        source = UploadFile(filename="song.lrc", file=io.BytesIO(b"no timestamps"))
+        with patch.object(main, "speech_model") as load, self.assertRaises(HTTPException) as error:
+            main.align_lyrics(audio, "", source, True)
+        self.assertEqual(error.exception.status_code, 422)
+        load.assert_not_called()
+
+    def test_quick_sync_checks_two_sections_and_reuses_them_on_fallback(self):
+        rows = [f"item{i} marker number index{i}" for i in range(18)]
+        source = "\n".join(f"[{i // 6:02}:{i % 6 * 10:02}.00]{row}" for i, row in enumerate(rows))
+        for quick, noisy, expected in [(True, False, "quick"), (False, False, "full"),
+                                       (True, True, "full")]:
+            with self.subTest(quick=quick, noisy=noisy):
+                spans = []
+
+                def transcribe(samples, **kwargs):
+                    if not quick:
+                        samples = range(180 * main.SAMPLE_RATE)
+                    begin = samples.start / main.SAMPLE_RATE
+                    end = samples.stop / main.SAMPLE_RATE
+                    spans.append((begin, end))
+                    words = []
+                    for i, row in enumerate(rows):
+                        start = 10 * i + (1.8 if noisy and i % 2 else 1)
+                        if begin <= start < end:
+                            words.extend(SimpleNamespace(word=word, start=start - begin + j * 0.2)
+                                         for j, word in enumerate(row.split()))
+                    return [SimpleNamespace(words=words)], SimpleNamespace(language="en", language_probability=0.9)
+
+                model = Mock()
+                model.transcribe.side_effect = transcribe
+                audio = UploadFile(filename="song.mp3", file=io.BytesIO())
+                lrc = UploadFile(filename="song.lrc", file=io.BytesIO(source.encode()))
+                with patch.object(main, "speech_model", return_value=model), \
+                        patch.object(main, "decode_recording", return_value=range(180 * main.SAMPLE_RATE)):
+                    response = main.align_lyrics(audio, "", lrc, True, quick)
+                self.assertEqual(response.headers["X-Sync-Mode"], expected)
+                if quick:
+                    self.assertEqual(spans[:2], [(0, 30), (150, 180)])
+                self.assertEqual(sum(end - start for start, end in spans), 60 if expected == "quick" else 180)
+                self.assertEqual(response.headers["X-Timing-Shift-Ms"], "1400" if noisy else "1000")
+
+    def test_quick_sync_rejects_a_strong_match_from_just_one_section(self):
+        lines = main.lyric_lines(lyrics())
+        self.assertIsNone(main.sampled_result(lyrics(), lines, transcript([2] * 6), [], 100))
+
+    def test_sparse_or_repeated_lyrics_skip_sampling(self):
+        self.assertIsNone(main.sample_starts([(i * 10000, ("same", "opening", "phrase")) for i in range(20)]))
+        self.assertIsNone(main.sample_starts(main.lyric_lines(lyrics())))
+
+    def test_close_durations_prefer_the_requested_artist(self):
+        response = Mock()
+        response.json.return_value = [
+            {"duration": 180, "artistName": "Other", "trackName": "Sample", "syncedLyrics": lyrics()},
+            {"duration": 181, "artistName": "Example", "trackName": "Sample",
+             "syncedLyrics": lyrics() + "\n[ar:Example]"},
+        ]
+        with patch.object(main.requests, "get", return_value=response):
+            source, difference = main.lookup("Sample Example", 180)
+        self.assertIn("[ar:Example]", source)
+        self.assertEqual(difference, 1)
+
     def test_lrclib_prefers_closest_duration(self):
         response = Mock()
         response.json.return_value = [
@@ -146,7 +239,66 @@ class ApiTests(unittest.TestCase):
                     self.assertEqual(error.exception.status_code, 409)
 
 
-class AppTests(unittest.TestCase):
+def find_control(control, key):
+    if getattr(control, "key", None) == key:
+        return control
+    children = [*getattr(control, "controls", [])]
+    content = getattr(control, "content", None)
+    if isinstance(content, mobile.ft.Control):
+        children.append(content)
+    for child in children:
+        match = find_control(child, key)
+        if match is not None:
+            return match
+    return None
+
+
+class AppTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cancelled_search_save_can_be_retried_without_another_search(self):
+        page = SimpleNamespace(services=[], update=Mock(), add=Mock())
+        response = Mock(content=b"timed text")
+        with patch.object(mobile.ft.FilePicker, "save_file", side_effect=[None, "track.lrc"]) as save, \
+                patch.object(mobile.requests, "get", return_value=response) as search:
+            mobile.main(page)
+            root = page.add.call_args.args[0]
+            find_control(root, "song_query").value = "track"
+            await find_control(root, "submit").on_click(None)
+            save_button = find_control(root, "save_result")
+            self.assertTrue(save_button.visible)
+            await save_button.on_click(None)
+            self.assertFalse(save_button.visible)
+            self.assertEqual(save.call_args.kwargs, {"file_name": "track.lrc", "src_bytes": b"timed text"})
+            search.assert_called_once()
+
+    async def test_local_lrc_overrides_search_and_quick_sync_can_be_disabled(self):
+        page = SimpleNamespace(services=[], update=Mock(), add=Mock())
+        response = Mock(content=b"corrected", headers={"X-Alignment-Confidence": "high",
+                                                       "X-Timing-Shift-Ms": "1"})
+        files = [[SimpleNamespace(name="track.mp3", bytes=b"audio")],
+                 [SimpleNamespace(name="track.lrc", bytes=b"timed text")]]
+        with patch.object(mobile.ft.FilePicker, "pick_files", side_effect=files), \
+                patch.object(mobile.ft.FilePicker, "save_file", return_value=None) as save, \
+                patch.object(mobile.requests, "post", return_value=response) as post:
+            mobile.main(page)
+            root = page.add.call_args.args[0]
+            song = find_control(root, "song_query")
+            song.value = "old query"
+            await find_control(root, "choose_audio").on_click(None)
+            await find_control(root, "choose_lrc").on_click(None)
+            self.assertFalse(song.visible)
+            quick = find_control(root, "quick")
+            self.assertTrue(quick.value)
+            quick.value = False
+            await find_control(root, "submit").on_click(None)
+            self.assertEqual(post.call_args.kwargs["data"]["query"], "")
+            self.assertEqual(post.call_args.kwargs["data"]["quick"], "false")
+            self.assertIn("0.001 s later", find_control(root, "result_title").value)
+            save.assert_awaited_once()
+            find_control(root, "remove_lrc").on_click(None)
+            self.assertTrue(song.visible)
+            self.assertEqual(song.value, "old query")
+            self.assertFalse(find_control(root, "save_result").visible)
+
     def test_upload_timeout_allows_retry_and_tentative_save_requires_click(self):
         picker = Mock()
         async def pick_files(**kwargs):
@@ -164,19 +316,6 @@ class AppTests(unittest.TestCase):
         def start_timer(coroutine):
             coroutine.close()
             return timer
-
-        def find_control(control, key):
-            if getattr(control, "key", None) == key:
-                return control
-            children = [*getattr(control, "controls", [])]
-            content = getattr(control, "content", None)
-            if isinstance(content, mobile.ft.Control):
-                children.append(content)
-            for child in children:
-                match = find_control(child, key)
-                if match is not None:
-                    return match
-            return None
 
         picker.pick_files = pick_files
         picker.save_file = save_file

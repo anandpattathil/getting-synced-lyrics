@@ -1,25 +1,29 @@
 # SyncYoLyrics
 
-Push the project to GitHub, including the `.github/workflows` folder. Open **Actions → Build Android APK**, select the completed run, and download **SyncYoLyrics-Android** under **Artifacts**. Extract the ZIP and open the APK on your Android phone. You can also start a build with **Run workflow**.
+To download timed lyrics, enter the song title and artist and choose **Find lyrics**. The save dialog lets you choose where to put the `.lrc` file.
 
 ## Correct a song's timing
 
-Choose an MP3 in the app. Enter the artist and song title to look up synchronized lyrics, or choose an existing UTF-8 LRC. Tap **Get lyrics** and save the corrected file. The app sends the recording to the lyrics server, which uses Whisper to estimate a single shift from matching lines across the track.
+Choose an MP3 and enter the artist and song title, or use **Open LRC** to supply your own UTF-8 file. Tap **Sync lyrics**. The app sends the recording to the lyrics server, which uses Whisper to estimate one timing adjustment for the whole track. The corrected file ends in `.aligned.lrc`.
 
-Search uses LRCLIB directly and selects synchronized lyrics with the closest track duration to the uploaded audio. A difference greater than two seconds is flagged as tentative. An uploaded LRC skips the search.
+The server looks up timed lyrics on LRCLIB. Among tracks within two seconds of your recording, it prefers the closest title and artist match, then the closest duration. If the closest duration differs by more than two seconds, the result is tentative. Supplying an LRC skips the search.
 
-Matching allows small word differences in each line's opening phrase and groups timing offsets within a 1.5-second range. Each lyric timestamp and audio occurrence contributes at most one vote per group. The largest group determines the shift, using its median offset. Repeated phrases can contribute when their timing supports the group.
+**Quick sync** is on by default in the new apps. For eligible recordings of at least 100 seconds, the server checks two lyric-rich sections of up to 30 seconds each. Both must support the same adjustment with high confidence, at least five distinct matching openings, at least 80% agreement and at most 450 ms of spread. When the evidence is weak, the server scans the remaining audio and reuses the sampled words. Short songs, sparse lyrics and known duration mismatches go straight to a full scan. Turn off Quick sync to check an edited recording in one continuous pass. Both modes upload the complete MP3.
+
+Matching allows small word differences in each line's opening phrase and groups timing offsets within a 1.5-second range. Each lyric timestamp and audio occurrence contributes at most one vote per group. The largest group determines the shift, using its median offset. Repeated phrases can contribute when their timing supports the group. Single-word lines are a fallback and always produce tentative results.
 
 The app shows the estimated shift, confidence level, and how many matched lines support it. Confidence reflects agreement, competing groups, timing spread, and coverage across the lyrics. It is a heuristic rather than a measured accuracy percentage. High-confidence results open the save dialog automatically. Other results offer **Save tentative LRC**, allowing review before saving. No matched phrases still returns an error because there is no offset to estimate.
 
-## Update the existing GitHub project
+## Test and build
 
-Replace root `main.py`, root `alignment.py`, root `requirements.txt`, and `mobile/main.py`. Update this README for the new behavior. Deploy the latest backend commit on Render, using the existing single-worker start command below. The server's home page reports revision `offset-clusters-v2` after deployment.
+Install the server and app dependencies with `python -m pip install -r requirements.txt -r mobile/requirements.txt`. Run `python -m unittest -v` from the repository root. The tests use simulated transcripts and service responses. Start the desktop app with `python app.py`.
 
-Download the newly built APK from GitHub Actions and install it to get confidence display and tentative saving. Older app builds can receive high-confidence corrections, but tentative results require the updated app. The existing workflow and mobile dependency files support this change.
+The Android workflow runs on pushes to `main` or manually under **Actions → Build Android APK → Run workflow**. Download **app-release** from the completed run and extract `SyncYoLyrics.apk`. This native Android app uses the system file picker and streams uploads. It installs separately from the older Flet build. Each GitHub runner uses a temporary signing key, so future builds may require removing a previous native test build before installing. Saved LRC files stay in the folder you chose.
+
+To build locally, run `gradle assembleRelease` from `android/` with Gradle 8.9, JDK 17 and Android SDK 35. The Android app supports Android 6 and newer. The desktop interface still runs from `mobile/main.py`. Check the server's home page for revision `sampled-sync-v4`. Older clients request a full scan.
 
 ## Run the alignment server
 
 Deploy the repository root to the app's existing Render service at `syncyolyrics.onrender.com`. Use `python -m pip install -r requirements.txt` as the build command and `uvicorn main:app --host 0.0.0.0 --port $PORT --workers 1` as the start command. A single process keeps one model in memory and accepts one alignment at a time.
 
-The first alignment request downloads the Whisper tiny model. The smaller model reduces resource use and can recognize fewer lyric lines accurately. Set the server environment variable `WHISPER_MODEL=base` to use the larger model when sufficient memory is available. Memory use for a full recording still needs verification on the 512 MB server. If you host the service elsewhere, update the URLs in `mobile/main.py` before building.
+The Android app calls `/warmup` when the first MP3 is selected. This starts loading Whisper while the user fills out the form. The audio is only sent when the user taps **Sync lyrics**. The server downloads Whisper tiny on first use. Set `WHISPER_MODEL=base` to use the larger model when sufficient memory is available. Memory use for a full recording still needs verification on the 512 MB server. For other hosts, update the URLs in `mobile/main.py` and `android/src/main/java/io/syncyolyrics/LyricsClient.java`.

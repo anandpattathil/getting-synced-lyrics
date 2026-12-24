@@ -1,9 +1,11 @@
+from collections import Counter, defaultdict
 from functools import lru_cache
 import logging
 import math
 import os
 from threading import Lock
 from time import monotonic
+from typing import Annotated
 from urllib.parse import quote
 from uuid import uuid4
 
@@ -11,11 +13,14 @@ import requests
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import Response
 
-from alignment import LINE, estimate_alignment
+from alignment import LINE, candidate_votes, lyric_lines, match_lines, match_votes, tokens
 
 app = FastAPI()
 logger = logging.getLogger("uvicorn.error")
 alignment_lock = Lock()
+model_lock = Lock()
+SAMPLE_RATE = 16000
+WINDOW = 30
 
 
 @app.middleware("http")
@@ -47,7 +52,7 @@ def reserve_alignment():
 @app.get("/")
 def home():
     return {"status": "Lyrics API is live. Go to /docs to test endpoints.",
-            "revision": "offset-clusters-v2"}
+            "revision": "sampled-sync-v4"}
 
 
 def lookup(query, duration=None):
@@ -76,7 +81,16 @@ def lookup(query, duration=None):
              and math.isfinite(item["duration"]) and item["duration"] > 0]
     if not timed:
         return candidates[0]["syncedLyrics"], None
-    best = min(timed, key=lambda item: abs(item["duration"] - duration))
+    query_words = set(tokens(query))
+
+    def rank(item):
+        difference = abs(item["duration"] - duration)
+        title = f"{item.get('trackName') or ''} {item.get('artistName') or ''}"
+        overlap = len(query_words.intersection(tokens(title)))
+        # Within the two-second tolerance, prefer a closer title/artist match.
+        return (max(2, difference), -overlap, difference)
+
+    best = min(timed, key=rank)
     difference = abs(best["duration"] - duration)
     logger.info("Selected LRCLIB track %s; duration difference %.2f seconds", best.get("id"), difference)
     return best["syncedLyrics"], difference
@@ -110,7 +124,7 @@ def download(text, name, extension, headers=None):
 @app.get("/download")
 def get_lyrics(query: str):
     lyrics, _ = lookup(query)
-    return download(lyrics, query, "txt")
+    return download(lyrics, query, "lrc")
 
 
 @lru_cache(maxsize=1)
@@ -123,9 +137,113 @@ def speech_model():
     return model
 
 
+def get_model():
+    # lru_cache alone can run the loader twice during concurrent cold starts.
+    with model_lock:
+        try:
+            return speech_model()
+        except Exception as exc:
+            logger.exception("Whisper model loading failed")
+            raise HTTPException(503, "The server could not load Whisper. Try again shortly.") from exc
+
+
+@app.get("/warmup")
+def warmup():
+    get_model()
+    return {"status": "ready"}
+
+
+def sample_starts(lines):
+    """Pick lyric-rich 30-second windows in opposite halves of the track."""
+    counts = Counter(phrase for _, phrase in lines)
+    windows = defaultdict(set)
+    for stamp, phrase in lines:
+        if len(phrase) >= 3 and counts[phrase] == 1:
+            start = stamp // (WINDOW * 1000) * WINDOW
+            windows[start].add(stamp)
+    choices = [start for start, stamps in windows.items() if len(stamps) >= 3]
+    if len(choices) < 2:
+        return None
+    times = [stamp / 1000 for stamp, _ in lines]
+    midpoint = (min(times) + max(times)) / 2
+    early = [start for start in choices if start + WINDOW <= midpoint]
+    late = [start for start in choices if start >= midpoint]
+    if not early or not late:
+        return None
+    first = max(early, key=lambda start: (len(windows[start]), -start))
+    last = max(late, key=lambda start: (len(windows[start]), start))
+    if last - first < max(60, (max(times) - min(times)) * 0.45):
+        return None
+    return first, last
+
+
+def decode_recording(file):
+    from faster_whisper.audio import decode_audio
+    return decode_audio(file, sampling_rate=SAMPLE_RATE)
+
+
+def transcribe(model, audio, offset=0, language=None):
+    segments, info = model.transcribe(
+        audio, word_timestamps=True, condition_on_previous_text=False,
+        beam_size=1, best_of=1, temperature=0.0, language=language,
+    )
+    words = [(word.word, offset + word.start) for segment in segments
+             for word in (segment.words or [])]
+    return words, info
+
+
+def sampled_result(source, lines, early, late, boundary):
+    # Separate streams prevent a phrase from spanning the gap between clips.
+    votes = candidate_votes(lines, early) + candidate_votes(lines, late)
+    votes = [vote for vote in votes if len(vote.phrase) > 1]
+    if not votes:
+        return None
+    result = match_votes(source, lines, votes, sample_boundary=boundary * 1000)
+    if (result.confidence == "high" and result.unique_matches >= 5
+            and result.coverage >= 0.45 and result.spread_ms <= 450
+            and result.matched_lines >= 0.8 * result.candidate_lines):
+        return result
+    return None
+
+
+def sync_recording(model, file, source, lines, quick):
+    starts = sample_starts(lines) if quick else None
+    if not starts:
+        words, _ = transcribe(model, file)
+        return match_lines(source, lines, words), False
+
+    # Decode once. On an uncertain result, fill only the gaps between clips.
+    audio = decode_recording(file)
+    duration = len(audio) / SAMPLE_RATE
+    first, last = starts
+    if duration < 100 or last + 15 > duration:
+        words, _ = transcribe(model, audio)
+        return match_lines(source, lines, words), False
+
+    def clip(start, end, language):
+        samples = audio[start * SAMPLE_RATE:end * SAMPLE_RATE]
+        return transcribe(model, samples, start, language)
+
+    early, info = clip(first, first + WINDOW, None)
+    language = info.language if info.language_probability >= 0.7 else None
+    late, _ = clip(last, last + WINDOW, language)
+    result = sampled_result(source, lines, early, late, last)
+    if result is not None:
+        return result, True
+
+    words = early + late
+    for start, end in [(0, first), (first + WINDOW, last), (last + WINDOW, math.ceil(duration))]:
+        if start < end:
+            more, _ = clip(start, end, language)
+            words.extend(more)
+    words.sort(key=lambda word: word[1])
+    return match_lines(source, lines, words), False
+
+
 @app.post("/align", dependencies=[Depends(reserve_alignment)])
 def align_lyrics(audio: UploadFile = File(...), query: str = Form(""),
-                 lrc: UploadFile = File(None), allow_tentative: bool = Form(False)):
+                 lrc: UploadFile = File(None), allow_tentative: bool = Form(False),
+                 quick: Annotated[bool, Form()] = False):
     started = monotonic()
     logger.info("Alignment request received; MP3 upload parsed")
     duration_difference = None
@@ -140,31 +258,20 @@ def align_lyrics(audio: UploadFile = File(...), query: str = Form(""),
     else:
         raise HTTPException(422, "Provide a song name or an existing LRC file.")
     try:
-        model = speech_model()
-    except Exception as exc:
-        logger.exception("Whisper model loading failed")
-        raise HTTPException(503, "The server could not load Whisper. Check installation and model download.") from exc
+        lines = lyric_lines(source)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    mismatch = duration_difference is not None and duration_difference > 2
+    model = get_model()
     try:
-        logger.info("Decoding audio and detecting language")
-        segments, info = model.transcribe(
-            audio.file, word_timestamps=True, condition_on_previous_text=False,
-            beam_size=1, best_of=1, temperature=0.0,
-        )
-        logger.info("Transcribing %.1f seconds of audio", info.duration)
-        words = []
-        for segment in segments:
-            words.extend((w.word, w.start) for w in (segment.words or []))
-            logger.info("Transcribed through %.1f seconds of audio; elapsed %.1f seconds",
-                        segment.end, monotonic() - started)
-        logger.info("Transcription complete; estimating lyric timing shift")
-        result = estimate_alignment(source, words)
+        result, stopped_early = sync_recording(model, audio.file, source, lines, quick and not mismatch)
     except ValueError as exc:
         logger.warning("Alignment could not complete: %s", exc)
         raise HTTPException(422, str(exc)) from exc
     except Exception as exc:
         logger.exception("Audio transcription failed")
         raise HTTPException(422, "Could not transcribe this recording. Check that the MP3 plays correctly.") from exc
-    if duration_difference is not None and duration_difference > 2:
+    if mismatch:
         result.confidence = "low"
     logger.info("Alignment finished in %.1f seconds; shift %d ms from %d lines; confidence %s",
                 monotonic() - started, result.shift_ms, result.matched_lines, result.confidence)
@@ -174,5 +281,6 @@ def align_lyrics(audio: UploadFile = File(...), query: str = Form(""),
         "X-Timing-Shift-Ms": str(result.shift_ms), "X-Matched-Lines": str(result.matched_lines),
         "X-Candidate-Lines": str(result.candidate_lines), "X-Alignment-Confidence": result.confidence,
         "X-Offset-Spread-Ms": str(result.spread_ms),
+        "X-Sync-Mode": "quick" if stopped_early else "full",
         "X-Duration-Difference-Seconds": "unknown" if duration_difference is None else f"{duration_difference:.2f}",
     })

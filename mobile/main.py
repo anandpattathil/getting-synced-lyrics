@@ -11,15 +11,16 @@ ALIGN_URL = os.getenv("LYRICS_ALIGN_URL", "https://syncyolyrics.onrender.com/ali
 # Requests also uses the connection timeout while sending the multipart body.
 ALIGN_TIMEOUT = (120, 900)
 
-BACKGROUND = "#101522"
-SURFACE = "#192233"
-BORDER = "#303D53"
-TEXT = "#F3F6FC"
-MUTED = "#BBC7DA"
-MINT = "#83EDC2"
-AMBER = "#FFD285"
-ERROR = "#FFB4AA"
-INK = "#10241D"
+BACKGROUND = "#0D1017"
+SURFACE = "#191D29"
+BORDER = "#373E50"
+TEXT = "#F6F7FC"
+MUTED = "#B0B9CF"
+MINT = "#77F1CF"
+LILAC = "#C1B5FF"
+AMBER = "#FFCF83"
+ERROR = "#FFADA6"
+INK = "#08251F"
 
 
 def card(*controls):
@@ -28,8 +29,20 @@ def card(*controls):
         border=ft.Border.all(1, BORDER),
         border_radius=20,
         padding=18,
-        content=ft.Column(controls=list(controls), spacing=12),
+        content=ft.Column(controls=list(controls), spacing=12,
+                          horizontal_alignment=ft.CrossAxisAlignment.STRETCH),
     )
+
+
+def waveform():
+    heights = (6, 10, 19, 12, 24, 34, 18, 10, 16, 8, 20, 35, 48, 30, 54, 39, 17,
+               28, 15, 9, 6, 12, 18, 30, 46, 23, 40, 29, 17, 23, 15, 9, 22, 34,
+               55, 40, 28, 42, 24, 12, 20, 10, 6, 11, 18, 26, 14, 20, 9, 5)
+    return ft.Row([
+        ft.Container(expand=True, height=height, border_radius=6,
+                     bgcolor=MINT if index < 30 else LILAC)
+        for index, height in enumerate(heights)
+    ], spacing=3, height=58, vertical_alignment=ft.CrossAxisAlignment.CENTER)
 
 
 def main(page: ft.Page):
@@ -39,22 +52,24 @@ def main(page: ft.Page):
     page.bgcolor = BACKGROUND
     page.scroll = ft.ScrollMode.AUTO
     page.padding = 0
-    status = ft.Text(key="status", color=MUTED, selectable=True)
+    status = ft.Text(key="status", color=MUTED, size=14, selectable=True)
     progress = ft.ProgressBar(key="sync_progress", color=MINT, bgcolor=BORDER)
     progress_label = ft.Text(color=TEXT, weight=ft.FontWeight.W_600, expand=True)
     elapsed_label = ft.Text(color=MUTED, size=12)
     progress_card = card(ft.Row([progress_label, elapsed_label], spacing=12), progress)
     progress_card.key = "progress_card"
     progress_card.visible = False
-    result_title = ft.Text(key="result_title", size=25, weight=ft.FontWeight.BOLD)
+    result_title = ft.Text(key="result_title", size=23, weight=ft.FontWeight.BOLD)
     result_detail = ft.Text(key="result_detail", color=MUTED)
     song = ft.TextField(
-        key="song_query", label="Song and artist", hint_text="e.g. Adele — Hello",
-        prefix_icon=ft.Icons.SEARCH, border_color=BORDER, border_radius=14,
+        key="song_query", hint_text="Song title and artist", text_size=15,
+        prefix_icon=ft.Icons.SEARCH_ROUNDED, border_color=BORDER, border_radius=14,
+        focused_border_color=MINT, bgcolor=BACKGROUND, color=TEXT,
     )
-    audio_name = ft.Text("Choose a song", color=TEXT, size=18, weight=ft.FontWeight.BOLD,
+    audio_name = ft.Text(color=TEXT, size=21, weight=ft.FontWeight.BOLD,
                          max_lines=2, overflow=ft.TextOverflow.ELLIPSIS)
-    audio_hint = ft.Text("MP3 recording", color=MUTED, size=13)
+    audio_hint = ft.Text(color=MUTED, size=13)
+    quick = ft.Switch(key="quick", value=True, active_color=MINT)
     picker = ft.FilePicker()
     page.services.append(picker)
     selected = {}
@@ -63,32 +78,43 @@ def main(page: ft.Page):
     def clear_result():
         pending.clear()
         result_card.visible = False
+        save_button.visible = False
+        wave.visible = True
         status.value = ""
         status.color = MUTED
 
     def refresh_inputs():
         audio = selected.get("mp3")
         lyrics = selected.get("lrc")
-        audio_name.value = audio.name if audio else "Choose a song"
+        audio_name.value = audio.name if audio else "Match your recording"
         size = getattr(audio, "size", None)
-        audio_hint.value = f"MP3 · {size / (1024 * 1024):.1f} MB" if size else "MP3 recording"
+        audio_hint.value = "Add an MP3 to correct lyric timing."
+        if audio:
+            size_text = f"{size / (1024 * 1024):.1f} MB · " if size else ""
+            audio_hint.value = size_text + "Sync sends this MP3 to the server."
         buttons["mp3"].content = "Replace MP3" if audio else "Choose MP3"
         lrc_name.value = lyrics.name if lyrics else ""
-        lrc_name.visible = lyrics is not None
-        buttons["lrc"].content = "Replace LRC" if lyrics else "Choose LRC"
-        submit.content = "Sync lyrics" if audio else "Download lyrics"
-        clear_button.visible = bool(selected)
+        file_row.visible = lyrics is not None
+        song.visible = lyrics is None
+        buttons["lrc"].content = "Replace" if lyrics else "Open LRC"
+        quick_row.visible = audio is not None
+        submit.content = "Sync lyrics" if audio or lyrics else "Find lyrics"
+        submit.icon = ft.Icons.GRAPHIC_EQ_ROUNDED if audio or lyrics else ft.Icons.SEARCH_ROUNDED
+        clear_button.visible = bool(selected or song.value)
 
     def song_changed(e):
         clear_result()
+        clear_button.visible = bool(selected or song.value)
         page.update()
 
     song.on_change = song_changed
+    quick.on_change = song_changed
 
     async def save_result(e):
         result = dict(pending)
-        if not result:
+        if not result or save_button.disabled:
             return
+        status.color = MUTED
         for control in [*busy_controls, save_button]:
             control.disabled = True
         page.update()
@@ -99,6 +125,7 @@ def main(page: ft.Page):
                 pending.clear()
                 save_button.visible = False
         except Exception as err:
+            status.color = ERROR
             status.value = f"Could not save the file: {err}"
         finally:
             for control in [*busy_controls, save_button]:
@@ -106,10 +133,21 @@ def main(page: ft.Page):
             page.update()
 
     async def choose(kind):
-        files = await picker.pick_files(
-            file_type=ft.FilePickerFileType.CUSTOM, allowed_extensions=[kind], with_data=True
-        )
+        try:
+            files = await picker.pick_files(
+                file_type=ft.FilePickerFileType.CUSTOM, allowed_extensions=[kind], with_data=True
+            )
+        except Exception:
+            status.color = ERROR
+            status.value = "Could not open the file picker. Try again."
+            page.update()
+            return
         if files:
+            if not files[0].bytes:
+                status.color = ERROR
+                status.value = "The file is empty or unreadable. Choose another file."
+                page.update()
+                return
             clear_result()
             selected[kind] = files[0]
             refresh_inputs()
@@ -121,9 +159,17 @@ def main(page: ft.Page):
     async def choose_lyrics(e):
         await choose("lrc")
 
+    def remove_lyrics(e):
+        selected.pop("lrc", None)
+        clear_result()
+        refresh_inputs()
+        page.update()
+
     buttons = {
-        "mp3": ft.OutlinedButton("Choose MP3", key="choose_audio", on_click=choose_audio),
-        "lrc": ft.OutlinedButton("Choose LRC", on_click=choose_lyrics),
+        "mp3": ft.Button("Choose MP3", key="choose_audio", icon=ft.Icons.AUDIO_FILE_ROUNDED,
+                         bgcolor="#F1EEFF", color="#25223D", height=44, on_click=choose_audio),
+        "lrc": ft.TextButton("Open LRC", key="choose_lrc", icon=ft.Icons.FOLDER_OPEN_ROUNDED,
+                             style=ft.ButtonStyle(color=LILAC), on_click=choose_lyrics),
     }
 
     async def show_elapsed(started):
@@ -134,9 +180,12 @@ def main(page: ft.Page):
             page.update()
 
     async def download_lyrics(e):
-        query = (song.value or "").strip()
+        if submit.disabled:
+            return
         audio = selected.get("mp3")
         lyrics = selected.get("lrc")
+        query = "" if lyrics else (song.value or "").strip()
+        open_save = False
         if lyrics and not audio:
             status.value = "Choose the MP3 that goes with this LRC."
             status.color = ERROR
@@ -149,6 +198,7 @@ def main(page: ft.Page):
                 control.disabled = True
             progress_label.value = "Sending MP3 and syncing lyrics…" if audio else "Searching LRCLIB…"
             elapsed_label.value = "0:00"
+            wave.visible = False
             progress_card.visible = True
             page.update()
             timer = asyncio.create_task(show_elapsed(monotonic()))
@@ -158,7 +208,8 @@ def main(page: ft.Page):
                     if lyrics:
                         files["lrc"] = (lyrics.name, lyrics.bytes, "text/plain")
                     response = await asyncio.to_thread(requests.post, ALIGN_URL,
-                                                       data={"query": query, "allow_tentative": "true"},
+                                                       data={"query": query, "allow_tentative": "true",
+                                                             "quick": str(quick.value).lower()},
                                                        files=files, timeout=ALIGN_TIMEOUT)
                 else:
                     response = await asyncio.to_thread(requests.get, DOWNLOAD_URL,
@@ -166,34 +217,37 @@ def main(page: ft.Page):
                 response.raise_for_status()
                 name = Path(audio.name).stem if audio else query
                 stem = "".join(c for c in name if c.isalnum() or c in " _-").strip() or "lyrics"
-                filename = stem + (".aligned.lrc" if audio else ".txt")
+                filename = stem + (".aligned.lrc" if audio else ".lrc")
                 if audio:
                     shift = int(response.headers["X-Timing-Shift-Ms"]) / 1000
                     confidence = response.headers.get("X-Alignment-Confidence", "unknown")
                     matches = response.headers.get("X-Matched-Lines", "?")
                     candidates = response.headers.get("X-Candidate-Lines", "?")
                     detail = f"{confidence.capitalize()} confidence · {matches} of {candidates} matches agree"
+                    if response.headers.get("X-Sync-Mode") == "quick":
+                        detail += "\nQuick sync checked two sections of the recording."
                     difference = response.headers.get("X-Duration-Difference-Seconds", "unknown")
                     if difference != "unknown" and float(difference) > 2:
                         detail += f"\nClosest LRCLIB track differs by {difference} s."
                     if shift:
                         direction = "later" if shift > 0 else "earlier"
-                        result_title.value = f"Lyrics shifted {abs(shift):.2f} s {direction}"
+                        amount = f"{abs(shift):.3f}".rstrip("0").rstrip(".")
+                        result_title.value = f"{amount} s {direction}"
                     else:
-                        result_title.value = "Lyrics already in sync"
+                        result_title.value = "No shift detected"
                     result_title.color = MINT if confidence == "high" else AMBER
                     result_detail.value = detail
-                    pending.update(filename=filename, content=response.content)
                     save_button.content = "Save corrected LRC" if confidence == "high" else "Save tentative LRC"
-                    save_button.visible = True
-                    save_button.disabled = False
-                    result_card.visible = True
-                    status.value = ""
+                    open_save = confidence == "high"
                 else:
-                    folder = Path("/sdcard/Download")
-                    dest = (folder if folder.exists() else Path.cwd()) / filename
-                    dest.write_bytes(response.content)
-                    status.value = f"Saved {dest}"
+                    result_title.value = "Timed lyrics found"
+                    result_title.color = MINT
+                    result_detail.value = filename
+                    save_button.content = "Save LRC"
+                    open_save = True
+                pending.update(filename=filename, content=response.content)
+                save_button.visible = True
+                result_card.visible = True
             except requests.HTTPError as err:
                 status.color = ERROR
                 try:
@@ -215,56 +269,70 @@ def main(page: ft.Page):
             finally:
                 timer.cancel()
                 progress_card.visible = False
+                wave.visible = not result_card.visible
                 for control in busy_controls:
                     control.disabled = False
+        if open_save:
+            await save_result(None)
         page.update()
 
     def clear_files(e):
         clear_result()
         selected.clear()
+        song.value = ""
+        quick.value = True
         refresh_inputs()
         page.update()
 
-    submit = ft.Button("Download lyrics", key="submit", icon=ft.Icons.GRAPHIC_EQ,
+    submit = ft.Button("Find lyrics", key="submit", icon=ft.Icons.SEARCH_ROUNDED,
                        bgcolor=MINT, color=INK, height=52, on_click=download_lyrics)
-    clear_button = ft.TextButton("Clear files", on_click=clear_files, visible=False)
-    save_button = ft.OutlinedButton("Save tentative LRC", key="save_result", icon=ft.Icons.DOWNLOAD,
-                                    on_click=save_result, visible=False)
-    lrc_name = ft.Text(color=MUTED, visible=False)
+    clear_button = ft.TextButton("Reset", key="reset", on_click=clear_files, visible=False)
+    save_button = ft.OutlinedButton("Save tentative LRC", key="save_result", icon=ft.Icons.DOWNLOAD_ROUNDED,
+                                    height=46, on_click=save_result, visible=False)
+    lrc_name = ft.Text(color=TEXT, max_lines=2, overflow=ft.TextOverflow.ELLIPSIS, expand=True)
+    remove_button = ft.IconButton(ft.Icons.CLOSE_ROUNDED, key="remove_lrc", icon_color=MUTED,
+                                  tooltip="Remove LRC", on_click=remove_lyrics)
+    file_row = ft.Row([ft.Icon(ft.Icons.LYRICS_OUTLINED, color=LILAC), lrc_name, remove_button])
+    quick_row = ft.Row([
+        ft.Column([
+            ft.Text("Quick sync", color=TEXT, size=16, weight=ft.FontWeight.W_600),
+            ft.Text("Check two sections first. Scan the full track if needed.", color=MUTED, size=13),
+        ], spacing=3, expand=True),
+        quick,
+    ])
     result_card = card(result_title, result_detail, save_button)
     result_card.key = "result_card"
     result_card.visible = False
-    busy_controls = [song, *buttons.values(), clear_button, submit]
+    busy_controls = [song, *buttons.values(), remove_button, quick, clear_button, submit]
     header = ft.Row([
-        ft.Container(ft.Icon(ft.Icons.GRAPHIC_EQ, color=INK), bgcolor=MINT,
-                     padding=10, border_radius=14),
-        ft.Text("SyncYoLyrics", color=TEXT, size=25, weight=ft.FontWeight.BOLD, expand=True),
-    ], spacing=12)
+        ft.Container(ft.Icon(ft.Icons.GRAPHIC_EQ_ROUNDED, color=INK, size=23),
+                     bgcolor=MINT, padding=8, border_radius=13),
+        ft.Text("SyncYoLyrics", color=TEXT, size=23, weight=ft.FontWeight.BOLD, expand=True),
+        clear_button,
+    ], spacing=10)
+    wave = waveform()
     audio_card = card(
-        ft.Row([
-            ft.Icon(ft.Icons.AUDIO_FILE_OUTLINED, color=MINT, size=28),
-            ft.Column([audio_name, audio_hint], spacing=3, expand=True),
-        ], spacing=12),
+        wave,
+        ft.Column([audio_name, audio_hint], spacing=4),
         buttons["mp3"],
-        ft.Text("Audio is sent to the server for timing correction.", color=MUTED, size=12),
+    )
+    audio_card.gradient = ft.LinearGradient(
+        begin=ft.Alignment.TOP_LEFT, end=ft.Alignment.BOTTOM_RIGHT,
+        colors=["#173538", "#22273D", "#322951"],
     )
     lyrics_card = card(
-        song,
-        ft.ExpansionTile(
-            title=ft.Text("Use an existing LRC", color=TEXT, size=14),
-            leading=ft.Icon(ft.Icons.LYRICS_OUTLINED, color=MUTED),
-            controls=[ft.Container(ft.Column([lrc_name, buttons["lrc"]], spacing=8),
-                                   padding=ft.Padding.only(bottom=8))],
-        ),
-        clear_button,
+        ft.Row([ft.Text("Lyrics", color=TEXT, size=18, weight=ft.FontWeight.BOLD, expand=True),
+                buttons["lrc"]]),
+        song, file_row,
     )
+    refresh_inputs()
     page.add(ft.Container(
         alignment=ft.Alignment.TOP_CENTER,
         content=ft.Container(
-            width=520, padding=ft.Padding.symmetric(horizontal=20, vertical=26),
+            width=500, padding=ft.Padding.symmetric(horizontal=18, vertical=24),
             content=ft.SafeArea(content=ft.Column(
-                [header, audio_card, lyrics_card, submit, progress_card, result_card, status],
-                spacing=16, horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+                [header, audio_card, lyrics_card, quick_row, submit, progress_card, result_card, status],
+                spacing=18, horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
             )),
         ),
     ))
