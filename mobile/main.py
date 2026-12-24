@@ -225,7 +225,7 @@ def main(page: ft.Page):
                     candidates = response.headers.get("X-Candidate-Lines", "?")
                     detail = f"{confidence.capitalize()} confidence · {matches} of {candidates} matches agree"
                     if response.headers.get("X-Sync-Mode") == "quick":
-                        detail += "\nQuick sync checked two sections of the recording."
+                        detail += "\nQuick sync found consistent timing across the recording."
                     difference = response.headers.get("X-Duration-Difference-Seconds", "unknown")
                     if difference != "unknown" and float(difference) > 2:
                         detail += f"\nClosest LRCLIB track differs by {difference} s."
@@ -296,7 +296,7 @@ def main(page: ft.Page):
     quick_row = ft.Row([
         ft.Column([
             ft.Text("Quick sync", color=TEXT, size=16, weight=ft.FontWeight.W_600),
-            ft.Text("Check two sections first. Scan the full track if needed.", color=MUTED, size=13),
+            ft.Text("Check short sections first. Scan the full track if needed.", color=MUTED, size=13),
         ], spacing=3, expand=True),
         quick,
     ])

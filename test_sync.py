@@ -175,7 +175,36 @@ class ApiTests(unittest.TestCase):
 
     def test_quick_sync_rejects_a_strong_match_from_just_one_section(self):
         lines = main.lyric_lines(lyrics())
-        self.assertIsNone(main.sampled_result(lyrics(), lines, transcript([2] * 6), [], 100))
+        self.assertIsNone(main.sampled_result(lyrics(), lines, [transcript([2] * 6), []]))
+
+    def test_third_window_resolves_incomplete_evidence(self):
+        source = "\n".join(f"[{i // 6:02}:{10 * (i % 6):02}.00]row{i} marker number index{i}"
+                           for i in range(18))
+        calls = []
+
+        def recognize(model, samples, offset, language):
+            calls.append(offset)
+            words = []
+            for start in (0, 10):
+                i = (start + offset) // 10
+                row = f"row{i} marker number index{i}"
+                words.extend((word, start + offset + 2 + j * 0.1) for j, word in enumerate(row.split()))
+            return words, SimpleNamespace(language="en", language_probability=0.9)
+
+        with patch.object(main, "transcribe", side_effect=recognize), \
+                patch.object(main, "decode_recording", return_value=range(180 * main.SAMPLE_RATE)):
+            result, quick = main.sync_recording(None, None, source, main.lyric_lines(source), True)
+        self.assertTrue(quick)
+        self.assertEqual(result.shift_ms, 2000)
+        self.assertEqual(len(set(calls)), 3)
+
+    def test_one_missed_onset_can_be_corroborated_by_both_sections(self):
+        words = transcript([2] * 5)
+        words[18] = ("mistaken", words[18][1])
+        result = main.sampled_result(lyrics(), main.lyric_lines(lyrics()), [words[:18], words[18:]])
+        self.assertEqual(result.shift_ms, 2000)
+        words[24] = ("mistaken", words[24][1])
+        self.assertIsNone(main.sampled_result(lyrics(), main.lyric_lines(lyrics()), [words[:18], words[18:]]))
 
     def test_sparse_or_repeated_lyrics_skip_sampling(self):
         self.assertIsNone(main.sample_starts([(i * 10000, ("same", "opening", "phrase")) for i in range(20)]))

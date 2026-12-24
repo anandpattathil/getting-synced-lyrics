@@ -52,7 +52,7 @@ def reserve_alignment():
 @app.get("/")
 def home():
     return {"status": "Lyrics API is live. Go to /docs to test endpoints.",
-            "revision": "sampled-sync-v4"}
+            "revision": "sampled-sync-v5"}
 
 
 def lookup(query, duration=None):
@@ -170,11 +170,21 @@ def sample_starts(lines):
     late = [start for start in choices if start >= midpoint]
     if not early or not late:
         return None
-    first = max(early, key=lambda start: (len(windows[start]), -start))
-    last = max(late, key=lambda start: (len(windows[start]), start))
-    if last - first < max(60, (max(times) - min(times)) * 0.45):
+    separation = max(60, (max(times) - min(times)) * 0.45)
+
+    def quality(pair):
+        a, b = pair
+        return len(windows[a]) + len(windows[b]), b - a
+
+    pairs = ((a, b) for a in early for b in late if b - a >= separation)
+    best = max(pairs, key=quality, default=None)
+    if best is None:
         return None
-    return first, last
+    first, last = best
+    remaining = [start for start in choices if start not in (first, last)]
+    if remaining:
+        return [first, last, max(remaining, key=lambda start: len(windows[start]))]
+    return [first, last]
 
 
 def decode_recording(file):
@@ -192,15 +202,17 @@ def transcribe(model, audio, offset=0, language=None):
     return words, info
 
 
-def sampled_result(source, lines, early, late, boundary):
+def sampled_result(source, lines, sections):
     # Separate streams prevent a phrase from spanning the gap between clips.
-    votes = candidate_votes(lines, early) + candidate_votes(lines, late)
-    votes = [vote for vote in votes if len(vote.phrase) > 1]
-    if not votes:
+    groups = [candidate_votes(lines, words) for words in sections]
+    if sum(bool(group) for group in groups) < 2:
         return None
-    result = match_votes(source, lines, votes, sample_boundary=boundary * 1000)
+    votes = [vote for group in groups for vote in group if len(vote.phrase) >= 3]
+    if len(votes) < 5:
+        return None
+    result = match_votes(source, lines, votes, sampled=True)
     if (result.confidence == "high" and result.unique_matches >= 5
-            and result.coverage >= 0.45 and result.spread_ms <= 450
+            and result.coverage >= 0.45
             and result.matched_lines >= 0.8 * result.candidate_lines):
         return result
     return None
@@ -215,8 +227,7 @@ def sync_recording(model, file, source, lines, quick):
     # Decode once. On an uncertain result, fill only the gaps between clips.
     audio = decode_recording(file)
     duration = len(audio) / SAMPLE_RATE
-    first, last = starts
-    if duration < 100 or last + 15 > duration:
+    if duration < 100 or starts[1] + 15 > duration:
         words, _ = transcribe(model, audio)
         return match_lines(source, lines, words), False
 
@@ -224,19 +235,32 @@ def sync_recording(model, file, source, lines, quick):
         samples = audio[start * SAMPLE_RATE:end * SAMPLE_RATE]
         return transcribe(model, samples, start, language)
 
-    early, info = clip(first, first + WINDOW, None)
-    language = info.language if info.language_probability >= 0.7 else None
-    late, _ = clip(last, last + WINDOW, language)
-    result = sampled_result(source, lines, early, late, last)
-    if result is not None:
-        return result, True
+    sections = {}
+    language = None
+    for start in starts:
+        # A third informative section can resolve borderline cases without a full scan.
+        if len(sections) == 2 and (duration < 135 or start + 15 > duration):
+            break
+        section, info = clip(start, start + WINDOW, language)
+        sections[start] = section
+        if info.language_probability >= 0.7:
+            language = info.language
+        if len(sections) >= 2:
+            result = sampled_result(source, lines, sections.values())
+            if result is not None:
+                return result, True
 
-    words = early + late
-    for start, end in [(0, first), (first + WINDOW, last), (last + WINDOW, math.ceil(duration))]:
-        if start < end:
-            more, _ = clip(start, end, language)
+    words = []
+    cursor = 0
+    for start in sorted(sections):
+        if cursor < start:
+            more, _ = clip(cursor, start, language)
             words.extend(more)
-    words.sort(key=lambda word: word[1])
+        words.extend(sections[start])
+        cursor = start + WINDOW
+    if cursor < duration:
+        more, _ = clip(cursor, math.ceil(duration), language)
+        words.extend(more)
     return match_lines(source, lines, words), False
 
 

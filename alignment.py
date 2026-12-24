@@ -140,7 +140,7 @@ def match_lines(lrc, lines, words):
     return match_votes(lrc, lines, candidate_votes(lines, words))
 
 
-def match_votes(lrc, lines, offsets, sample_boundary=None):
+def match_votes(lrc, lines, offsets, sampled=False):
     if not offsets:
         raise ValueError("No lyric phrases matched the recording. Check the lyrics and song version.")
     offsets.sort()
@@ -148,10 +148,13 @@ def match_votes(lrc, lines, offsets, sample_boundary=None):
     clusters = []
     winning = []
     best_rank = (0, 0)
+    # An outlier near a good cluster shouldn't stretch the quick estimate.
+    # It still counts against the fraction of lines supporting that cluster.
+    tolerance = 450 if sampled else 1500
     for left, delta in enumerate(deltas):
         if left and delta == deltas[left - 1]:
             continue
-        right = bisect_right(deltas, delta + 1500)
+        right = bisect_right(deltas, delta + tolerance)
         votes = []
         used_lines, used_audio = set(), set()
         # Each lyric timestamp and audio occurrence can vote once per cluster.
@@ -166,7 +169,7 @@ def match_votes(lrc, lines, offsets, sample_boundary=None):
             winning = votes
         clusters.append((len(votes), median(vote.delta for vote in votes)))
     shift = round(median(vote.delta for vote in winning))
-    competing = max((count for count, center in clusters if abs(center - shift) > 1500), default=0)
+    competing = max((count for count, center in clusters if abs(center - shift) > tolerance), default=0)
     candidate_lines = len({vote.stamp for vote in offsets})
     support = len(winning) / candidate_lines
     times = [vote.stamp for vote in winning]
@@ -195,12 +198,15 @@ def match_votes(lrc, lines, offsets, sample_boundary=None):
     result = re.sub(r"(?i)\[offset:\s*[+-]?\d+\s*\]", "[offset:0]", result)
     reported_shift = shift + (int(old_offset[1]) if old_offset else 0)
     # A repeated chorus alone gives weak evidence for stopping transcription.
-    unique_matches = {vote.phrase for vote in winning if vote.onset and len(vote.phrase) >= 3}
-    if sample_boundary is not None:
-        # Both sampled sections must support the same winning adjustment.
-        early = {v.phrase for v in winning if v.time < sample_boundary and v.onset and len(v.phrase) >= 3}
-        late = {v.phrase for v in winning if v.time >= sample_boundary and v.onset and len(v.phrase) >= 3}
-        if min(len(early), len(late)) < 2:
+    unique_matches = {v.phrase for v in winning if len(v.phrase) >= 3}
+    if sampled:
+        # Allow a missed first word only when independent, clear onsets agree.
+        midpoint = (min(track_times) + max(track_times)) / 2
+        early = [v for v in winning if v.stamp < midpoint]
+        late = [v for v in winning if v.stamp >= midpoint]
+        if (len({v.phrase for v in winning if v.onset}) < 4
+                or any(len({v.phrase for v in side}) < 2 or not any(v.onset for v in side)
+                       for side in (early, late))):
             confidence = "low"
     return AlignmentResult(result, reported_shift, len(winning), candidate_lines, confidence,
                            spread, coverage, len(unique_matches))

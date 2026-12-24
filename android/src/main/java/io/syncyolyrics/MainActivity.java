@@ -186,7 +186,7 @@ public final class MainActivity extends Activity {
         explanation.setOrientation(LinearLayout.VERTICAL);
         explanation.setPadding(0, 0, dp(12), 0);
         add(explanation, label("Quick sync", 16, TEXT, true), 0);
-        add(explanation, label("Check two sections first. Scan the full track if needed.", 13, MUTED, false), 3);
+        add(explanation, label("Check short sections first. Scan the full track if needed.", 13, MUTED, false), 3);
         expand(quickRow, explanation);
         quick = new Switch(this);
         quick.setContentDescription("Quick sync");

@@ -8,7 +8,7 @@ Choose an MP3 and enter the artist and song title, or use **Open LRC** to supply
 
 The server looks up timed lyrics on LRCLIB. Among tracks within two seconds of your recording, it prefers the closest title and artist match, then the closest duration. If the closest duration differs by more than two seconds, the result is tentative. Supplying an LRC skips the search.
 
-**Quick sync** is on by default in the new apps. For eligible recordings of at least 100 seconds, the server checks two lyric-rich sections of up to 30 seconds each. Both must support the same adjustment with high confidence, at least five distinct matching openings, at least 80% agreement and at most 450 ms of spread. When the evidence is weak, the server scans the remaining audio and reuses the sampled words. Short songs, sparse lyrics and known duration mismatches go straight to a full scan. Turn off Quick sync to check an edited recording in one continuous pass. Both modes upload the complete MP3.
+**Quick sync** is on by default in the new apps. For eligible recordings of at least 100 seconds, the server checks two lyric-rich sections of up to 30 seconds each. On longer recordings it can check a third section if needed. Both halves of the lyrics must support the same adjustment with high confidence, at least five distinct matching phrases, at least 80% agreement and at most 450 ms of spread. When the evidence is weak, the server scans the remaining audio and reuses the sampled words. Short songs, sparse lyrics and known duration mismatches go straight to a full scan. Turn off Quick sync to check an edited recording in one continuous pass. Both modes upload the complete MP3.
 
 Matching allows small word differences in each line's opening phrase and groups timing offsets within a 1.5-second range. Each lyric timestamp and audio occurrence contributes at most one vote per group. The largest group determines the shift, using its median offset. Repeated phrases can contribute when their timing supports the group. Single-word lines are a fallback and always produce tentative results.
 
@@ -20,7 +20,7 @@ Install the server and app dependencies with `python -m pip install -r requireme
 
 The Android workflow runs on pushes to `main` or manually under **Actions → Build Android APK → Run workflow**. Download **app-release** from the completed run and extract `SyncYoLyrics.apk`. This native Android app uses the system file picker and streams uploads. It installs separately from the older Flet build. Each GitHub runner uses a temporary signing key, so future builds may require removing a previous native test build before installing. Saved LRC files stay in the folder you chose.
 
-To build locally, run `gradle assembleRelease` from `android/` with Gradle 8.9, JDK 17 and Android SDK 35. The Android app supports Android 6 and newer. The desktop interface still runs from `mobile/main.py`. Check the server's home page for revision `sampled-sync-v4`. Older clients request a full scan.
+To build locally, run `gradle assembleRelease` from `android/` with Gradle 8.9, JDK 17 and Android SDK 35. The Android app supports Android 6 and newer. The desktop interface still runs from `mobile/main.py`. Check the server's home page for revision `sampled-sync-v5`. Older clients request a full scan.
 
 ## Run the alignment server
 

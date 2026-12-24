@@ -229,7 +229,7 @@ final class LyricsClient {
                 + " confidence · " + header(connection, "X-Matched-Lines", "?") + " of "
                 + header(connection, "X-Candidate-Lines", "?") + " matches agree";
         if ("quick".equals(connection.getHeaderField("X-Sync-Mode"))) {
-            detail += "\nQuick sync checked two sections of the recording.";
+            detail += "\nQuick sync found consistent timing across the recording.";
         }
         String difference = header(connection, "X-Duration-Difference-Seconds", "unknown");
         if (difference.matches("[0-9]+(\\.[0-9]+)?") && Double.parseDouble(difference) > 2) {
