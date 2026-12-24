@@ -52,7 +52,7 @@ def reserve_alignment():
 @app.get("/")
 def home():
     return {"status": "Lyrics API is live. Go to /docs to test endpoints.",
-            "revision": "sampled-sync-v5"}
+            "revision": "sampled-sync-v6"}
 
 
 def lookup(query, duration=None):
@@ -174,17 +174,17 @@ def sample_starts(lines):
 
     def quality(pair):
         a, b = pair
-        return len(windows[a]) + len(windows[b]), b - a
+        # Balance how many anchors are available against how much of the
+        # track they cover. A dense verse alone gives little evidence of drift.
+        return (len(windows[a]) + len(windows[b])) * (b - a)
 
     pairs = ((a, b) for a in early for b in late if b - a >= separation)
     best = max(pairs, key=quality, default=None)
     if best is None:
         return None
     first, last = best
-    remaining = [start for start in choices if start not in (first, last)]
-    if remaining:
-        return [first, last, max(remaining, key=lambda start: len(windows[start]))]
-    return [first, last]
+    remaining = [start for start in choices if start not in best]
+    return [first, last] + sorted(remaining, key=lambda start: -len(windows[start]))
 
 
 def decode_recording(file):
@@ -202,20 +202,34 @@ def transcribe(model, audio, offset=0, language=None):
     return words, info
 
 
-def sampled_result(source, lines, sections):
-    # Separate streams prevent a phrase from spanning the gap between clips.
-    groups = [candidate_votes(lines, words) for words in sections]
+def sampled_result(source, lines, groups):
     if sum(bool(group) for group in groups) < 2:
         return None
     votes = [vote for group in groups for vote in group if len(vote.phrase) >= 3]
     if len(votes) < 5:
         return None
+    # Missing first words are poor timing anchors. Use them as corroboration
+    # only when we don't already have enough directly observed line starts.
+    anchors = [vote for vote in votes if vote.onset]
+    if len({vote.phrase for vote in anchors}) >= 5:
+        votes = anchors
     result = match_votes(source, lines, votes, sampled=True)
     if (result.confidence == "high" and result.unique_matches >= 5
             and result.coverage >= 0.45
             and result.matched_lines >= 0.8 * result.candidate_lines):
         return result
     return None
+
+
+def extra_window(starts, groups, duration):
+    # Favor the half that produced fewer distinct opening words.
+    first, last = starts[:2]
+    counts = [len({v.phrase for v in group if v.onset and len(v.phrase) >= 3}) for group in groups]
+    weak = first if counts[0] < counts[1] else last
+    candidates = [start for start in starts[2:] if start + 15 <= duration]
+    if counts[0] == counts[1]:
+        return next(iter(candidates), None)
+    return min(candidates, key=lambda start: abs(start - weak), default=None)
 
 
 def sync_recording(model, file, source, lines, quick):
@@ -236,17 +250,23 @@ def sync_recording(model, file, source, lines, quick):
         return transcribe(model, samples, start, language)
 
     sections = {}
+    groups = []
     language = None
-    for start in starts:
-        # A third informative section can resolve borderline cases without a full scan.
-        if len(sections) == 2 and (duration < 135 or start + 15 > duration):
-            break
+    for index in range(3):
+        if index == 2:
+            start = extra_window(starts, groups, duration) if duration >= 135 else None
+            if start is None:
+                break
+        else:
+            start = starts[index]
         section, info = clip(start, start + WINDOW, language)
         sections[start] = section
+        # Match independently so a phrase cannot span the gap between clips.
+        groups.append(candidate_votes(lines, section))
         if info.language_probability >= 0.7:
             language = info.language
         if len(sections) >= 2:
-            result = sampled_result(source, lines, sections.values())
+            result = sampled_result(source, lines, groups)
             if result is not None:
                 return result, True
 

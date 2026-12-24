@@ -175,7 +175,15 @@ class ApiTests(unittest.TestCase):
 
     def test_quick_sync_rejects_a_strong_match_from_just_one_section(self):
         lines = main.lyric_lines(lyrics())
-        self.assertIsNone(main.sampled_result(lyrics(), lines, [transcript([2] * 6), []]))
+        votes = main.candidate_votes(lines, transcript([2] * 6))
+        self.assertIsNone(main.sampled_result(lyrics(), lines, [votes, []]))
+
+    def test_extra_window_favors_the_half_with_fewer_reliable_anchors(self):
+        lines = main.lyric_lines(lyrics())
+        votes = main.candidate_votes(lines, transcript([2] * 6))
+        starts = [0, 150, 30, 120]
+        self.assertEqual(main.extra_window(starts, [votes, votes[:1]], 180), 120)
+        self.assertEqual(main.extra_window(starts, [votes[:2], votes], 180), 30)
 
     def test_third_window_resolves_incomplete_evidence(self):
         source = "\n".join(f"[{i // 6:02}:{10 * (i % 6):02}.00]row{i} marker number index{i}"
@@ -200,11 +208,17 @@ class ApiTests(unittest.TestCase):
 
     def test_one_missed_onset_can_be_corroborated_by_both_sections(self):
         words = transcript([2] * 5)
+        lines = main.lyric_lines(lyrics())
+
+        def estimate():
+            groups = [main.candidate_votes(lines, part) for part in (words[:18], words[18:])]
+            return main.sampled_result(lyrics(), lines, groups)
+
         words[18] = ("mistaken", words[18][1])
-        result = main.sampled_result(lyrics(), main.lyric_lines(lyrics()), [words[:18], words[18:]])
+        result = estimate()
         self.assertEqual(result.shift_ms, 2000)
         words[24] = ("mistaken", words[24][1])
-        self.assertIsNone(main.sampled_result(lyrics(), main.lyric_lines(lyrics()), [words[:18], words[18:]]))
+        self.assertIsNone(estimate())
 
     def test_sparse_or_repeated_lyrics_skip_sampling(self):
         self.assertIsNone(main.sample_starts([(i * 10000, ("same", "opening", "phrase")) for i in range(20)]))
