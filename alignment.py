@@ -1,4 +1,4 @@
-"""Estimate one recording-wide shift from timestamped, transcribed words."""
+"""Align lyric timestamps to a recording using transcribed words."""
 import re
 import unicodedata
 from bisect import bisect_right
@@ -52,6 +52,7 @@ class AlignmentResult:
     spread_ms: int
     coverage: float = 0
     unique_matches: int = 0
+    section_shifts: tuple = ()
 
 
 def lyric_lines(lrc):
@@ -140,6 +141,59 @@ def match_lines(lrc, lines, words):
     return match_votes(lrc, lines, candidate_votes(lines, words))
 
 
+def section_shifts(votes, shift):
+    """Find sustained timing changes in a full scan, ignoring isolated matches."""
+    anchors = []
+    used_lines, used_audio = set(), set()
+    for vote in sorted(votes, key=lambda v: (-v.score, abs(v.delta - shift))):
+        if not vote.onset or len(vote.phrase) < 3 or abs(vote.delta - shift) > 2000:
+            continue
+        if vote.stamp in used_lines or vote.time in used_audio:
+            continue
+        anchors.append(vote)
+        used_lines.add(vote.stamp)
+        used_audio.add(vote.time)
+
+    # Require three distinct phrases in a local group and a clear time gap
+    # between groups. This avoids mistaking normal word jitter for drift.
+    groups = []
+    for vote in sorted(anchors, key=lambda v: v.stamp):
+        if not groups or vote.stamp - groups[-1][-1].stamp > 25000:
+            groups.append([])
+        groups[-1].append(vote)
+    sections = []
+    for group in groups:
+        # Find the densest interval before taking the median. A single noisy
+        # word should not pull the interval away from its other observations.
+        ordered = sorted(group, key=lambda v: v.delta)
+        deltas = [v.delta for v in ordered]
+        left = max(range(len(ordered)), key=lambda i: bisect_right(deltas, deltas[i] + 800) - i)
+        right = bisect_right(deltas, deltas[left] + 800)
+        reliable = sorted(ordered[left:right], key=lambda v: v.stamp)
+        if len(reliable) < 0.7 * len(group) or len({v.phrase for v in reliable}) < 3:
+            continue
+        start, end = reliable[0].stamp, reliable[-1].stamp
+        if end - start >= 5000:
+            sections.append((start, end, round(median(v.delta for v in reliable))))
+    if len(sections) < 2 or sections[-1][0] - sections[0][0] < 45000:
+        return ()
+    shifts = [delta for _, _, delta in sections]
+    return tuple(sections) if max(shifts) - min(shifts) >= 650 else ()
+
+
+def local_shift(stamp, sections):
+    """Keep the correction steady inside a section and blend across gaps."""
+    previous_end, previous_shift = sections[0][1:]
+    for start, end, delta in sections[1:]:
+        if stamp <= previous_end:
+            return previous_shift
+        if stamp < start:
+            fraction = (stamp - previous_end) / (start - previous_end)
+            return round(previous_shift + fraction * (delta - previous_shift))
+        previous_end, previous_shift = end, delta
+    return previous_shift
+
+
 def match_votes(lrc, lines, offsets, sampled=False):
     if not offsets:
         raise ValueError("No lyric phrases matched the recording. Check the lyrics and song version.")
@@ -168,7 +222,10 @@ def match_votes(lrc, lines, offsets, sampled=False):
             best_rank = rank
             winning = votes
         clusters.append((len(votes), median(vote.delta for vote in votes)))
-    shift = round(median(vote.delta for vote in winning))
+    direct = [v for v in winning if v.onset]
+    # Missing opening words can confirm a match but move its onset too late.
+    timing = direct if len({v.phrase for v in direct}) >= 3 else winning
+    shift = round(median(vote.delta for vote in timing))
     competing = max((count for count, center in clusters if abs(center - shift) > tolerance), default=0)
     candidate_lines = len({vote.stamp for vote in offsets})
     support = len(winning) / candidate_lines
@@ -185,8 +242,16 @@ def match_votes(lrc, lines, offsets, sampled=False):
                 and coverage >= 0.4 and spread <= 1000):
             confidence = "high"
 
+    sections = ()
+    if not sampled and competing < len(winning) * 0.75 and spread >= 650:
+        sections = section_shifts(offsets, shift)
+        if sections:
+            confidence = "low"
+
     def shifted(match):
-        ms = max(0, milliseconds(match) + shift)
+        stamp = milliseconds(match)
+        delta = local_shift(stamp, sections) if sections else shift
+        ms = max(0, stamp + delta)
         minute, ms = divmod(ms, 60000)
         second, ms = divmod(ms, 1000)
         fraction = f"{ms:03d}" if ms % 10 else f"{ms // 10:02d}"
@@ -209,7 +274,7 @@ def match_votes(lrc, lines, offsets, sampled=False):
                        for side in (early, late))):
             confidence = "low"
     return AlignmentResult(result, reported_shift, len(winning), candidate_lines, confidence,
-                           spread, coverage, len(unique_matches))
+                           spread, coverage, len(unique_matches), sections)
 
 
 def phrase_similarity(phrase, stream, start):

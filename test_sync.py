@@ -42,6 +42,26 @@ def finish(coroutine):
 
 
 class MatchingTests(unittest.TestCase):
+    def test_separate_sections_correct_sustained_timing_changes(self):
+        rows = [f"[{minute:02d}:{i * 5:02d}.00]section{minute} row{i} marker{minute}{i} three distinct words"
+                for minute in (0, 1) for i in range(4)]
+        words = [(word, minute * 60 + i * 5 + delay + j * 0.2)
+                 for minute, delay in [(0, 1.2), (1, 0.1)] for i in range(4)
+                 for j, word in enumerate(rows[minute * 4 + i].split("]")[1].split())]
+        source = "\n".join(rows[:4] + ["[00:37.50]<00:37.50>middle"] + rows[4:])
+        result = estimate_alignment(source, words)
+        self.assertEqual(len(result.section_shifts), 2)
+        self.assertEqual(result.confidence, "low")
+        self.assertIn("[00:01.20]", result.text)
+        self.assertIn("[00:38.15]<00:38.15>", result.text)
+        self.assertIn("[01:00.10]", result.text)
+
+    def test_missing_onsets_do_not_move_clear_phrases_later(self):
+        words = [item for i, item in enumerate(transcript([2] * 6)) if i < 18 or i % 6]
+        result = estimate_alignment(lyrics(), words)
+        self.assertEqual(result.shift_ms, 2000)
+        self.assertFalse(result.section_shifts)
+
     def test_missing_opening_words_do_not_pull_times_back_across_a_pause(self):
         words = [item for index, item in enumerate(transcript([2] * 6)) if index % 6]
         result = estimate_alignment(lyrics(), words)

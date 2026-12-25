@@ -52,7 +52,7 @@ def reserve_alignment():
 @app.get("/")
 def home():
     return {"status": "Lyrics API is live. Go to /docs to test endpoints.",
-            "revision": "sampled-sync-v6"}
+            "revision": "section-sync-v7"}
 
 
 def lookup(query, duration=None):
@@ -326,5 +326,6 @@ def align_lyrics(audio: UploadFile = File(...), query: str = Form(""),
         "X-Candidate-Lines": str(result.candidate_lines), "X-Alignment-Confidence": result.confidence,
         "X-Offset-Spread-Ms": str(result.spread_ms),
         "X-Sync-Mode": "quick" if stopped_early else "full",
+        "X-Timing-Sections": str(len(result.section_shifts)),
         "X-Duration-Difference-Seconds": "unknown" if duration_difference is None else f"{duration_difference:.2f}",
     })

@@ -135,7 +135,8 @@ def main(page: ft.Page):
     async def choose(kind):
         try:
             files = await picker.pick_files(
-                file_type=ft.FilePickerFileType.CUSTOM, allowed_extensions=[kind], with_data=True
+                file_type=ft.FilePickerFileType.CUSTOM,
+                allowed_extensions=["mp3", "mpeg"] if kind == "mp3" else ["lrc"], with_data=True
             )
         except Exception:
             status.color = ERROR
@@ -216,6 +217,8 @@ def main(page: ft.Page):
                                                        params={"query": query}, timeout=30)
                 response.raise_for_status()
                 name = Path(audio.name).stem if audio else query
+                if audio and audio.name.lower().endswith(".mp3.mpeg"):
+                    name = name[:-4]
                 stem = "".join(c for c in name if c.isalnum() or c in " _-").strip() or "lyrics"
                 filename = stem + (".aligned.lrc" if audio else ".lrc")
                 if audio:
@@ -229,7 +232,9 @@ def main(page: ft.Page):
                     difference = response.headers.get("X-Duration-Difference-Seconds", "unknown")
                     if difference != "unknown" and float(difference) > 2:
                         detail += f"\nClosest LRCLIB track differs by {difference} s."
-                    if shift:
+                    if response.headers.get("X-Timing-Sections", "0") != "0":
+                        result_title.value = "Timing adjusted by section"
+                    elif shift:
                         direction = "later" if shift > 0 else "earlier"
                         amount = f"{abs(shift):.3f}".rstrip("0").rstrip(".")
                         result_title.value = f"{amount} s {direction}"

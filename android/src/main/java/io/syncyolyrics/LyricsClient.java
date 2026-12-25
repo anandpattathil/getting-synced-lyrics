@@ -69,7 +69,12 @@ final class LyricsClient {
         }
     }
 
-    static Result fetch(ContentResolver resolver, Uri audio, Uri lrc, String query, boolean quick)
+    interface Progress {
+        void update(String stage, int percent);
+    }
+
+    static Result fetch(ContentResolver resolver, Uri audio, Uri lrc, String query, boolean quick,
+                        Progress progress)
             throws IOException {
         query = query == null || lrc != null ? "" : query.trim();
         if (audio == null && lrc != null) throw new IOException("Choose the MP3 for this LRC.");
@@ -78,7 +83,8 @@ final class LyricsClient {
         String path = sync ? "/align" : "/download?query=" + URLEncoder.encode(query, "UTF-8");
         HttpURLConnection connection = open(path, sync ? 900_000 : 90_000);
         try {
-            String name = sync ? upload(connection, resolver, audio, lrc, query, quick) : query;
+            String name = sync ? upload(connection, resolver, audio, lrc, query, quick, progress) : query;
+            if (sync) progress.update("Matching lyric timing…", -1);
             int status = connection.getResponseCode();
             if (status != 200) throw serverError(connection, status);
             byte[] content = read(connection.getInputStream());
@@ -102,7 +108,8 @@ final class LyricsClient {
     }
 
     private static String upload(HttpURLConnection connection, ContentResolver resolver,
-                                 Uri audio, Uri lrc, String query, boolean quick) throws IOException {
+                                 Uri audio, Uri lrc, String query, boolean quick, Progress progress)
+            throws IOException {
         String boundary = UUID.randomUUID().toString();
         String field = "--" + boundary + "\r\nContent-Disposition: form-data; name=\"";
         // Use fixed wire filenames so provider names never enter multipart headers.
@@ -129,15 +136,16 @@ final class LyricsClient {
         }
         try (OutputStream out = connection.getOutputStream()) {
             out.write(prefix);
-            recording.writeTo(resolver, out);
+            recording.writeTo(resolver, out, progress);
             if (lyrics != null) {
                 out.write(separator);
-                lyrics.writeTo(resolver, out);
+                lyrics.writeTo(resolver, out, null);
             }
             out.write(end);
         }
-        int dot = recording.name.lastIndexOf('.');
-        return dot > 0 ? recording.name.substring(0, dot) : recording.name;
+        String name = recording.name.replaceFirst("(?i)\\.mp3\\.mpeg$", ".mp3");
+        int dot = name.lastIndexOf('.');
+        return dot > 0 ? name.substring(0, dot) : name;
     }
 
     static final class Document {
@@ -161,15 +169,20 @@ final class LyricsClient {
             if (size == 0) throw new IOException("The selected file is empty. Choose another file.");
         }
 
-        void writeTo(ContentResolver resolver, OutputStream out) throws IOException {
+        void writeTo(ContentResolver resolver, OutputStream out, Progress progress) throws IOException {
             try (InputStream in = resolver.openInputStream(uri)) {
                 if (in == null) throw new IOException("Could not open the selected file. Choose it again.");
                 byte[] buffer = new byte[BUFFER_SIZE];
                 int count;
                 long sent = 0;
+                long nextUpdate = 0;
                 while ((count = in.read(buffer)) != -1) {
                     out.write(buffer, 0, count);
                     sent += count;
+                    if (progress != null && size > 0 && android.os.SystemClock.elapsedRealtime() >= nextUpdate) {
+                        progress.update("Uploading MP3", (int) Math.min(100, sent * 100 / size));
+                        nextUpdate = android.os.SystemClock.elapsedRealtime() + 750;
+                    }
                 }
                 if (sent == 0 || (size >= 0 && sent != size)) {
                     throw new IOException("The file was empty or changed. Choose it again.");
@@ -223,6 +236,9 @@ final class LyricsClient {
         }
         String seconds = BigDecimal.valueOf(shift, 3).abs().stripTrailingZeros().toPlainString();
         String title = shift == 0 ? "No shift detected" : seconds + (shift > 0 ? " s later" : " s earlier");
+        if (!"0".equals(header(connection, "X-Timing-Sections", "0"))) {
+            title = "Timing adjusted by section";
+        }
         String confidence = header(connection, "X-Alignment-Confidence", "unknown");
         boolean tentative = !"high".equals(confidence);
         String detail = Character.toUpperCase(confidence.charAt(0)) + confidence.substring(1)
@@ -236,6 +252,7 @@ final class LyricsClient {
             detail += "\nClosest LRCLIB track differs by " + difference + " s.";
             tentative = true;
         }
+        if (tentative) filename = filename.replace(".aligned.lrc", ".tentative.lrc");
         return new Result(content, title, detail, tentative, filename);
     }
 }

@@ -1,10 +1,12 @@
 # SyncYoLyrics
 
-To download timed lyrics, enter the song title and artist and choose **Find lyrics**. The save dialog lets you choose where to put the `.lrc` file.
+Enter the song title and artist and choose **Find lyrics** to download timed lyrics. Android saves the result in **Downloads/SyncYoLyrics**. On desktop, choose a location in the save dialog.
 
 ## Correct a song's timing
 
-Choose an MP3 and enter the artist and song title, or use **Open LRC** to supply your own UTF-8 file. Tap **Sync lyrics**. The app sends the recording to the lyrics server, which uses Whisper to estimate one timing adjustment for the whole track. The corrected file ends in `.aligned.lrc`.
+Choose an MP3, check the artist and title, or use **Open LRC** to supply your own UTF-8 file. Android reads embedded tags to suggest a search and recognizes MP3s shared with a second `.mpeg` extension. Tap **Sync lyrics**. The app sends the recording to the lyrics server, which uses Whisper to estimate a timing adjustment. When several lines in different sections consistently require different adjustments, a full scan can apply separate corrections and interpolate between them. These results are marked tentative.
+
+On Android, allow notifications to see upload progress, elapsed time during matching and a completion or failure message. You can switch apps or lock the phone while the foreground service runs. Force-stopping the app interrupts the request. Corrected files end in `.aligned.lrc`, and tentative results end in `.tentative.lrc`. If automatic saving fails, tap the notification to choose a folder. Use **Earlier** or **Later** to adjust the result by 0.1 seconds per tap and save a separate copy without uploading again.
 
 The server looks up timed lyrics on LRCLIB. Among tracks within two seconds of your recording, it prefers the closest title and artist match, then the closest duration. If the closest duration differs by more than two seconds, the result is tentative. Supplying an LRC skips the search.
 
@@ -12,7 +14,7 @@ The server looks up timed lyrics on LRCLIB. Among tracks within two seconds of y
 
 Matching allows small word differences in each line's opening phrase and groups timing offsets within a 1.5-second range. Each lyric timestamp and audio occurrence contributes at most one vote per group. The largest group determines the shift, using its median offset. Repeated phrases can contribute when their timing supports the group. Single-word lines are a fallback and always produce tentative results.
 
-The app shows the estimated shift, confidence level, and how many matched lines support it. Confidence reflects agreement, competing groups, timing spread, and coverage across the lyrics. It is a heuristic rather than a measured accuracy percentage. High-confidence results open the save dialog automatically. Other results offer **Save tentative LRC**, allowing review before saving. No matched phrases still returns an error because there is no offset to estimate.
+The app shows the timing correction and how many matched lines support it. Confidence reflects agreement, competing groups, timing spread and coverage across the lyrics. On desktop, high-confidence results open the save dialog automatically. Other results offer **Save tentative LRC**. If no phrases match, check the recording and song version.
 
 ## Test and build
 
@@ -20,7 +22,7 @@ Install the server and app dependencies with `python -m pip install -r requireme
 
 The Android workflow runs on pushes to `main` or manually under **Actions → Build Android APK → Run workflow**. Download **app-release** from the completed run and extract `SyncYoLyrics.apk`. This native Android app uses the system file picker and streams uploads. It installs separately from the older Flet build. Each GitHub runner uses a temporary signing key, so future builds may require removing a previous native test build before installing. Saved LRC files stay in the folder you chose.
 
-To build locally, run `gradle assembleRelease` from `android/` with Gradle 8.9, JDK 17 and Android SDK 35. The Android app supports Android 6 and newer. The desktop interface still runs from `mobile/main.py`. Check the server's home page for revision `sampled-sync-v6`. Older clients request a full scan.
+To build locally, run `gradle assembleRelease` from `android/` with Gradle 8.9, JDK 17 and Android SDK 35. The Android app supports Android 6 and newer. The desktop interface runs from `mobile/main.py`. Check the server's home page for revision `section-sync-v7`. Older clients request a full scan.
 
 ## Run the alignment server
 

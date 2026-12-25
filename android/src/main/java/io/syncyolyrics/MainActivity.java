@@ -1,9 +1,12 @@
 package io.syncyolyrics;
 
+import android.Manifest;
 import android.app.Activity;
+import android.content.pm.PackageManager;
 import android.content.ActivityNotFoundException;
 import android.content.ContentResolver;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -12,6 +15,8 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
+import android.media.MediaMetadataRetriever;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.text.Editable;
@@ -43,8 +48,9 @@ import static android.view.View.VISIBLE;
 import static android.view.ViewGroup.LayoutParams.MATCH_PARENT;
 import static android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
 
-public final class MainActivity extends Activity {
+public final class MainActivity extends Activity implements SyncService.Listener {
     private static final int PICK_MP3 = 1, PICK_LRC = 2, SAVE = 3;
+    private static final int SYNC_PERMISSION = 4;
     private static final int BACKGROUND = 0xff0d1017, SURFACE = 0xff191d29, BORDER = 0xff373e50;
     private static final int TEXT = 0xfff6f7fc, MUTED = 0xffb0b9cf, MINT = 0xff77f1cf;
     private static final int LILAC = 0xffc1b5ff, AMBER = 0xffffcf83, ERROR = 0xffffada6;
@@ -52,18 +58,24 @@ public final class MainActivity extends Activity {
 
     // Waking the service must never delay a file read or upload.
     private final ExecutorService worker = Executors.newFixedThreadPool(2);
-    private Uri audio, lyrics;
+    private Uri audio, lyrics, deferredSave;
     private LyricsClient.Result pending;
-    private boolean warmingStarted, busy, resumed, autoSave;
+    private boolean warmingStarted, busy, resumed, startWhenResumed, restoring;
+    private SyncService.Job lastRendered;
+    private ProgressBar bar;
 
     private ScrollView scroll;
     private View waveform;
     private LinearLayout fileRow, quickRow, progress, result;
     private TextView audioName, audioHint, lyricsName, progressLabel, title, detail, status;
     private EditText song;
+    private String suggestedQuery = "";
     private Switch quick;
     private Chronometer elapsed;
     private Button reset, chooseAudio, chooseLyrics, removeLyrics, submit, save;
+    private Button earlier, later;
+    private TextView adjustment;
+    private int adjustmentMs;
     private View[] inputs;
 
     @Override
@@ -88,9 +100,50 @@ public final class MainActivity extends Activity {
         buildLyrics(page);
         buildActions(page);
         setContentView(scroll);
-        inputs = new View[]{reset, chooseAudio, chooseLyrics, removeLyrics, song, quick, submit, save};
-        if (state != null) restoreInputs(state);
+        inputs = new View[]{reset, chooseAudio, chooseLyrics, removeLyrics, song, quick, submit, save,
+                earlier, later};
+        if (state != null) {
+            // Restoring fields fires their change listeners. Keep the service's
+            // result if the job finished while this activity was being recreated.
+            restoring = true;
+            restoreInputs(state);
+            restoring = false;
+        }
         refreshInputs();
+        openLatest(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (SyncService.SHOW_RESULT.equals(intent.getAction())) openLatest(intent);
+    }
+
+    private void openLatest(Intent intent) {
+        if (busy || pending != null || SyncService.hasJob()) {
+            scrollToBottom();
+            return;
+        }
+        SharedPreferences prefs = getSharedPreferences("sync", MODE_PRIVATE);
+        if (prefs.getBoolean("retry", false)) {
+            runJob("Restoring LRC…", () -> {
+                LyricsClient.Result restored = LrcStorage.readRetry(this);
+                return () -> {
+                    showResult(restored);
+                    if (deferredSave != null) {
+                        Uri destination = deferredSave;
+                        deferredSave = null;
+                        writeResult(destination);
+                    } else {
+                        message("Choose a folder to save this LRC.", false);
+                    }
+                };
+            });
+        } else if (SyncService.SHOW_RESULT.equals(intent.getAction())) {
+            String last = prefs.getString("last", null);
+            if (last != null) message(last, false);
+        }
     }
 
     private void buildHeader(LinearLayout page) {
@@ -199,6 +252,7 @@ public final class MainActivity extends Activity {
         submit = button("Find lyrics", 0xff08251f, MINT, v -> fetch());
         submit.setMinHeight(dp(52));
         add(page, submit, 18);
+        add(page, label("Auto-save to Downloads/SyncYoLyrics", 13, MUTED, false), 8);
 
         progress = card();
         LinearLayout row = row();
@@ -209,9 +263,10 @@ public final class MainActivity extends Activity {
         elapsed.setPadding(dp(8), 0, 0, 0);
         row.addView(elapsed);
         add(progress, row, 0);
-        ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         bar.setIndeterminate(true);
         bar.setIndeterminateTintList(ColorStateList.valueOf(MINT));
+        bar.setProgressTintList(ColorStateList.valueOf(MINT));
         add(progress, bar, 8);
         progress.setVisibility(GONE);
         add(page, progress, 16);
@@ -223,6 +278,15 @@ public final class MainActivity extends Activity {
         save.setBackground(ripple(outline(SURFACE, MUTED)));
         add(result, title, 0);
         add(result, detail, 8);
+        LinearLayout timing = row();
+        earlier = button("Earlier", LILAC, Color.TRANSPARENT, v -> adjust(-100));
+        later = button("Later", LILAC, Color.TRANSPARENT, v -> adjust(100));
+        adjustment = label("0.0 s", 15, TEXT, true);
+        adjustment.setGravity(Gravity.CENTER);
+        timing.addView(earlier);
+        expand(timing, adjustment);
+        timing.addView(later);
+        add(result, timing, 8);
         add(result, save, 14);
         result.setVisibility(GONE);
         add(page, result, 16);
@@ -251,8 +315,11 @@ public final class MainActivity extends Activity {
     }
 
     private void clearResult() {
+        if (restoring) return;
         pending = null;
-        autoSave = false;
+        deferredSave = null;
+        SyncService.clearFinished(this);
+        lastRendered = null;
         result.setVisibility(GONE);
         status.setVisibility(GONE);
         waveform.setVisibility(VISIBLE);
@@ -277,6 +344,7 @@ public final class MainActivity extends Activity {
             status.setVisibility(GONE);
             waveform.setVisibility(GONE);
             progressLabel.setText(label);
+            bar.setIndeterminate(true);
             elapsed.setBase(SystemClock.elapsedRealtime());
             elapsed.start();
             progress.setVisibility(VISIBLE);
@@ -297,12 +365,25 @@ public final class MainActivity extends Activity {
 
     private void chooseDestination() {
         if (pending == null || busy) return;
-        autoSave = false;
         Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE);
         // A text/plain MIME type can make providers append .txt to the LRC name.
-        intent.setType("application/octet-stream");
-        intent.putExtra(Intent.EXTRA_TITLE, pending.filename);
+        intent.setType(LrcStorage.mimeType());
+        intent.putExtra(Intent.EXTRA_TITLE, outputName());
         launchPicker(intent, SAVE);
+    }
+
+    private String outputName() {
+        if (adjustmentMs == 0) return pending.filename;
+        return pending.filename.substring(0, pending.filename.length() - 4) + ".adjusted.lrc";
+    }
+
+    private void adjust(int step) {
+        if (pending == null || busy) return;
+        adjustmentMs += step;
+        adjustment.setText(adjustmentMs == 0 ? "0.0 s" :
+                String.format(Locale.ROOT, "%+.1f s", adjustmentMs / 1000.0));
+        save.setText(adjustmentMs == 0 ? "Save a copy" : "Save adjusted LRC");
+        save.setVisibility(VISIBLE);
     }
 
     private void launchPicker(Intent intent, int request) {
@@ -318,7 +399,7 @@ public final class MainActivity extends Activity {
         super.onActivityResult(request, code, data);
         if (request != PICK_MP3 && request != PICK_LRC && request != SAVE) return;
         if (code != RESULT_OK || data == null || data.getData() == null) {
-            if (request == SAVE) message("Save canceled. You can save again below.", false);
+            if (request == SAVE) message("Save canceled. You can try again.", false);
             return;
         }
         Uri uri = data.getData();
@@ -334,18 +415,20 @@ public final class MainActivity extends Activity {
         runJob("Opening file…", () -> {
             ContentResolver resolver = getContentResolver();
             LyricsClient.Document file = new LyricsClient.Document(resolver, uri);
-            String extension = recording ? ".mp3" : ".lrc";
-            if (!file.name.toLowerCase(Locale.ROOT).endsWith(extension)) {
+            String query = recording ? recordingQuery(file) : "";
+            if (!recording && !file.name.toLowerCase(Locale.ROOT).endsWith(".lrc")) {
                 String type = resolver.getType(uri);
-                boolean recognized = recording ? "audio/mpeg".equals(type) || "audio/mp3".equals(type)
-                        : "application/x-lrc".equals(type) || "text/lrc".equals(type);
-                if (!recognized) throw new IOException("Choose a " + extension + " file.");
+                if (!"application/lrc".equals(type) && !"application/x-lrc".equals(type)
+                        && !"text/lrc".equals(type)) throw new IOException("Choose an LRC file.");
             }
             String size = file.size < 0 ? "" : Formatter.formatShortFileSize(this, file.size) + " · ";
             return () -> {
                 clearResult();
                 if (recording) {
                     audio = uri;
+                    String entered = song.getText().toString().trim();
+                    if (entered.isEmpty() || entered.equals(suggestedQuery)) song.setText(query);
+                    suggestedQuery = query;
                     audioName.setText(file.name);
                     audioHint.setText(size + UPLOAD_NOTICE);
                     if (!warmingStarted) {
@@ -359,6 +442,39 @@ public final class MainActivity extends Activity {
                 refreshInputs();
             };
         });
+    }
+
+    private String recordingQuery(LyricsClient.Document file) throws IOException {
+        String name = file.name.toLowerCase(Locale.ROOT);
+        String type = getContentResolver().getType(file.uri);
+        boolean mp3 = name.endsWith(".mp3") || "audio/mpeg".equals(type) || "audio/mp3".equals(type);
+        String title = null;
+        String artist = null;
+        // A messaging app may append .mpeg and report an MP3 as video/mpeg.
+        MediaMetadataRetriever tags = new MediaMetadataRetriever();
+        try {
+            tags.setDataSource(this, file.uri);
+            String detected = tags.extractMetadata(MediaMetadataRetriever.METADATA_KEY_MIMETYPE);
+            mp3 |= "audio/mpeg".equals(detected) || "audio/mp3".equals(detected);
+            title = tags.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE);
+            artist = tags.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST);
+        } catch (RuntimeException ignored) {
+            // Some providers expose only a stream, without a seekable descriptor.
+        } finally {
+            tags.release();
+        }
+        if (!mp3 && name.endsWith(".mpeg")) {
+            try (java.io.InputStream stream = getContentResolver().openInputStream(file.uri)) {
+                if (stream != null) {
+                    int a = stream.read(), b = stream.read(), c = stream.read();
+                    mp3 = (a == 'I' && b == 'D' && c == '3')
+                            || (a == 255 && b >= 0 && (b & 0xe6) == 0xe2 && c >= 0 && (c & 0xf0) != 0xf0);
+                }
+            }
+        }
+        if (!mp3) throw new IOException("Choose an MP3 audio file.");
+        if (title == null || title.trim().isEmpty()) return "";
+        return (title.trim() + " " + (artist == null ? "" : artist.trim())).trim();
     }
 
     private void fetch() {
@@ -375,24 +491,64 @@ public final class MainActivity extends Activity {
         getSystemService(InputMethodManager.class).hideSoftInputFromWindow(song.getWindowToken(), 0);
         song.clearFocus();
         clearResult();
-        boolean quickSync = quick.isChecked();
-        String label = audio == null ? "Searching for lyrics…" : "Sending MP3 and syncing lyrics…";
-        runJob(label, () -> {
-            LyricsClient.Result fetched = LyricsClient.fetch(getContentResolver(), audio, lyrics, query, quickSync);
-            return () -> {
-                showResult(fetched);
-                autoSave = !fetched.tentative;
-                if (resumed && autoSave) chooseDestination();
-            };
-        });
+        String permission = null;
+        if (Build.VERSION.SDK_INT >= 33) permission = Manifest.permission.POST_NOTIFICATIONS;
+        else if (Build.VERSION.SDK_INT < 29) permission = Manifest.permission.WRITE_EXTERNAL_STORAGE;
+        if (permission != null && checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED
+                && !getSharedPreferences("sync", MODE_PRIVATE).getBoolean("asked", false)) {
+            getSharedPreferences("sync", MODE_PRIVATE).edit().putBoolean("asked", true).apply();
+            requestPermissions(new String[]{permission}, SYNC_PERMISSION);
+            return;
+        }
+        startTransfer();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int request, String[] permissions, int[] grants) {
+        super.onRequestPermissionsResult(request, permissions, grants);
+        if (request != SYNC_PERMISSION) return;
+        // Declining notifications still allows a foreground transfer.
+        if (resumed) startTransfer();
+        else startWhenResumed = true;
+    }
+
+    private void startTransfer() {
+        startWhenResumed = false;
+        try {
+            SyncService.start(this, audio, lyrics, song.getText().toString().trim(), quick.isChecked());
+        } catch (IllegalStateException | SecurityException failure) {
+            message("Could not start background sync. Try again with the app open.", true);
+        }
+    }
+
+    @Override
+    public void render(SyncService.Job job) {
+        if (job.stage != null) {
+            if (!busy) setBusy(job.stage);
+            elapsed.setBase(job.started);
+            bar.setIndeterminate(job.percent < 0);
+            if (job.percent >= 0) bar.setProgress(job.percent);
+            progressLabel.setText(job.percent < 0 ? job.stage : job.stage + " · " + job.percent + "%");
+            return;
+        }
+        if (lastRendered == job) return;
+        lastRendered = job;
+        setBusy(null);
+        if (job.result != null) {
+            showResult(job.result);
+            if (job.saved) save.setText("Save a copy");
+        }
+        message(job.message, !job.saved);
     }
 
     private void showResult(LyricsClient.Result fetched) {
         pending = fetched;
+        adjustmentMs = 0;
+        adjustment.setText("0.0 s");
         title.setText(fetched.title);
         title.setTextColor(fetched.tentative ? AMBER : MINT);
         detail.setText(fetched.detail);
-        save.setText(audio == null ? "Save LRC" : fetched.tentative ? "Save tentative LRC" : "Save corrected LRC");
+        save.setText(fetched.tentative ? "Save tentative LRC" : "Save LRC");
         save.setVisibility(VISIBLE);
         result.setVisibility(VISIBLE);
         waveform.setVisibility(GONE);
@@ -401,21 +557,29 @@ public final class MainActivity extends Activity {
 
     private void writeResult(Uri uri) {
         LyricsClient.Result current = pending;
+        // A document picker can return before a large retry file is restored.
+        if (current == null && busy) {
+            deferredSave = uri;
+            return;
+        }
         if (current == null) {
             message("The previous result expired. Run the search or sync again.", true);
             return;
         }
+        int offset = adjustmentMs;
+        String filename = outputName();
         runJob("Saving LRC…", () -> {
             try (OutputStream stream = getContentResolver().openOutputStream(uri, "wt")) {
                 if (stream == null) throw new IOException();
-                stream.write(current.content);
+                stream.write(LrcTiming.adjust(current.content, offset));
             } catch (IOException | SecurityException e) {
                 throw new IOException("Could not save the LRC. Try a different folder.", e);
             }
             return () -> {
-                pending = null;
+                SyncService.clearFinished(this);
+                lastRendered = null;
                 save.setVisibility(GONE);
-                message("Saved " + current.filename, false);
+                message("Saved " + filename, false);
             };
         });
     }
@@ -447,10 +611,22 @@ public final class MainActivity extends Activity {
     }
 
     @Override
+    protected void onStart() {
+        super.onStart();
+        SyncService.attach(this);
+    }
+
+    @Override
+    protected void onStop() {
+        SyncService.detach(this);
+        super.onStop();
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
         resumed = true;
-        if (autoSave) chooseDestination();
+        if (startWhenResumed) startTransfer();
     }
 
     @Override
@@ -474,6 +650,7 @@ public final class MainActivity extends Activity {
         out.putString("audioHint", audioHint.getText().toString());
         out.putString("lyricsName", lyricsName.getText().toString());
         out.putString("song", song.getText().toString());
+        out.putString("suggestedQuery", suggestedQuery);
         out.putBoolean("quick", quick.isChecked());
         // The system may reclaim this activity while its document picker is open.
         // Never put the recording or an oversized response in the state bundle.
@@ -483,6 +660,7 @@ public final class MainActivity extends Activity {
             out.putString("detail", pending.detail);
             out.putString("filename", pending.filename);
             out.putBoolean("tentative", pending.tentative);
+            out.putInt("adjustment", adjustmentMs);
         }
     }
 
@@ -493,11 +671,13 @@ public final class MainActivity extends Activity {
         audioHint.setText(state.getString("audioHint"));
         lyricsName.setText(state.getString("lyricsName"));
         song.setText(state.getString("song"));
+        suggestedQuery = state.getString("suggestedQuery", "");
         quick.setChecked(state.getBoolean("quick", true));
         byte[] content = state.getByteArray("content");
         if (content != null) {
             showResult(new LyricsClient.Result(content, state.getString("title"), state.getString("detail"),
                     state.getBoolean("tentative"), state.getString("filename")));
+            if (state.getInt("adjustment") != 0) adjust(state.getInt("adjustment"));
         }
     }
 
