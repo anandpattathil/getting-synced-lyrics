@@ -70,7 +70,7 @@ public final class MainActivity extends Activity implements SyncService.Listener
     private TextView audioName, audioHint, lyricsName, progressLabel, title, detail, status;
     private EditText song;
     private String suggestedQuery = "";
-    private Switch quick;
+    private Switch quick, autoSave;
     private Chronometer elapsed;
     private Button reset, chooseAudio, chooseLyrics, removeLyrics, submit, save;
     private Button earlier, later;
@@ -101,7 +101,7 @@ public final class MainActivity extends Activity implements SyncService.Listener
         buildActions(page);
         setContentView(scroll);
         inputs = new View[]{reset, chooseAudio, chooseLyrics, removeLyrics, song, quick, submit, save,
-                earlier, later};
+                earlier, later, autoSave};
         if (state != null) {
             // Restoring fields fires their change listeners. Keep the service's
             // result if the job finished while this activity was being recreated.
@@ -137,6 +137,7 @@ public final class MainActivity extends Activity implements SyncService.Listener
                         writeResult(destination);
                     } else {
                         message("Choose a folder to save this LRC.", false);
+                        promptForDestination();
                     }
                 };
             });
@@ -249,10 +250,25 @@ public final class MainActivity extends Activity implements SyncService.Listener
         quickRow.addView(quick);
         add(page, quickRow, 18);
 
+        SharedPreferences prefs = getSharedPreferences("sync", MODE_PRIVATE);
+        autoSave = new Switch(this);
+        autoSave.setText("Auto-save");
+        autoSave.setTextColor(TEXT);
+        autoSave.setTextSize(16);
+        autoSave.setMinHeight(dp(48));
+        autoSave.setChecked(prefs.getBoolean("autoSave", false));
+        TextView location = label("", 13, MUTED, false);
+        autoSave.setOnCheckedChangeListener((view, checked) -> {
+            prefs.edit().putBoolean("autoSave", checked).apply();
+            updateLocation(location);
+        });
+        updateLocation(location);
+        add(page, autoSave, 12);
+        add(page, location, 0);
+
         submit = button("Find lyrics", 0xff08251f, MINT, v -> fetch());
         submit.setMinHeight(dp(52));
         add(page, submit, 18);
-        add(page, label("Auto-save to Downloads/SyncYoLyrics", 13, MUTED, false), 8);
 
         progress = card();
         LinearLayout row = row();
@@ -363,6 +379,20 @@ public final class MainActivity extends Activity implements SyncService.Listener
         launchPicker(intent, request);
     }
 
+    private void updateLocation(TextView location) {
+        location.setText(autoSave.isChecked() ? "Save to Downloads/SyncYoLyrics"
+                : "Choose a folder and filename when the LRC is ready.");
+    }
+
+    private void promptForDestination() {
+        if (!resumed || busy || pending == null || isFinishing()) return;
+        SharedPreferences prefs = getSharedPreferences("sync", MODE_PRIVATE);
+        if (!prefs.getBoolean("prompt", false)) return;
+        // Consume once so canceling the picker leaves the Save as button available.
+        prefs.edit().remove("prompt").apply();
+        chooseDestination();
+    }
+
     private void chooseDestination() {
         if (pending == null || busy) return;
         Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE);
@@ -382,7 +412,7 @@ public final class MainActivity extends Activity implements SyncService.Listener
         adjustmentMs += step;
         adjustment.setText(adjustmentMs == 0 ? "0.0 s" :
                 String.format(Locale.ROOT, "%+.1f s", adjustmentMs / 1000.0));
-        save.setText(adjustmentMs == 0 ? "Save a copy" : "Save adjusted LRC");
+        save.setText(adjustmentMs == 0 ? "Save as…" : "Save adjusted LRC");
         save.setVisibility(VISIBLE);
     }
 
@@ -493,7 +523,9 @@ public final class MainActivity extends Activity implements SyncService.Listener
         clearResult();
         String permission = null;
         if (Build.VERSION.SDK_INT >= 33) permission = Manifest.permission.POST_NOTIFICATIONS;
-        else if (Build.VERSION.SDK_INT < 29) permission = Manifest.permission.WRITE_EXTERNAL_STORAGE;
+        else if (Build.VERSION.SDK_INT < 29 && autoSave.isChecked()) {
+            permission = Manifest.permission.WRITE_EXTERNAL_STORAGE;
+        }
         if (permission != null && checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED
                 && !getSharedPreferences("sync", MODE_PRIVATE).getBoolean("asked", false)) {
             getSharedPreferences("sync", MODE_PRIVATE).edit().putBoolean("asked", true).apply();
@@ -538,7 +570,8 @@ public final class MainActivity extends Activity implements SyncService.Listener
             showResult(job.result);
             if (job.saved) save.setText("Save a copy");
         }
-        message(job.message, !job.saved);
+        message(job.message, job.result == null);
+        promptForDestination();
     }
 
     private void showResult(LyricsClient.Result fetched) {
@@ -548,7 +581,7 @@ public final class MainActivity extends Activity implements SyncService.Listener
         title.setText(fetched.title);
         title.setTextColor(fetched.tentative ? AMBER : MINT);
         detail.setText(fetched.detail);
-        save.setText(fetched.tentative ? "Save tentative LRC" : "Save LRC");
+        save.setText(fetched.tentative ? "Save tentative LRC as…" : "Save as…");
         save.setVisibility(VISIBLE);
         result.setVisibility(VISIBLE);
         waveform.setVisibility(GONE);
@@ -567,7 +600,6 @@ public final class MainActivity extends Activity implements SyncService.Listener
             return;
         }
         int offset = adjustmentMs;
-        String filename = outputName();
         runJob("Saving LRC…", () -> {
             try (OutputStream stream = getContentResolver().openOutputStream(uri, "wt")) {
                 if (stream == null) throw new IOException();
@@ -578,8 +610,8 @@ public final class MainActivity extends Activity implements SyncService.Listener
             return () -> {
                 SyncService.clearFinished(this);
                 lastRendered = null;
-                save.setVisibility(GONE);
-                message("Saved " + filename, false);
+                save.setText("Save a copy");
+                message("LRC saved.", false);
             };
         });
     }
@@ -627,6 +659,7 @@ public final class MainActivity extends Activity implements SyncService.Listener
         super.onResume();
         resumed = true;
         if (startWhenResumed) startTransfer();
+        else promptForDestination();
     }
 
     @Override

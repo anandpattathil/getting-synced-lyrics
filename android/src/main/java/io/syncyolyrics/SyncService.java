@@ -74,13 +74,15 @@ public final class SyncService extends Service {
         SharedPreferences prefs = context.getSharedPreferences("sync", MODE_PRIVATE);
         if (!prefs.contains("last")) return;
         if (prefs.getBoolean("retry", false)) LrcStorage.discardRetry(context);
-        prefs.edit().remove("last").remove("retry").apply();
+        prefs.edit().remove("last").remove("retry").remove("prompt").apply();
         context.getSystemService(NotificationManager.class).cancel(COMPLETE);
     }
 
     static void start(Context context, Uri audio, Uri lrc, String query, boolean quick) {
         if (current != null && current.stage != null) return;
         Intent request = new Intent(context, SyncService.class)
+                .putExtra("autoSave", context.getSharedPreferences("sync", MODE_PRIVATE)
+                        .getBoolean("autoSave", false))
                 .putExtra("audio", audio).putExtra("lyrics", lrc)
                 .putExtra("query", query).putExtra("quick", quick);
         if (audio != null) {
@@ -117,6 +119,7 @@ public final class SyncService extends Service {
         Uri lrc = request.getParcelableExtra("lyrics");
         String query = request.getStringExtra("query");
         boolean quick = request.getBooleanExtra("quick", true);
+        boolean autoSave = request.getBooleanExtra("autoSave", false);
         if (current == null) current = new Job(audio != null);
         working = true;
         try {
@@ -127,11 +130,11 @@ public final class SyncService extends Service {
         }
         notifications.cancel(COMPLETE);
         wakeLock.acquire(20 * 60_000L);
-        worker.execute(() -> process(audio, lrc, query, quick));
+        worker.execute(() -> process(audio, lrc, query, quick, autoSave));
         return START_NOT_STICKY;
     }
 
-    private void process(Uri audio, Uri lrc, String query, boolean quick) {
+    private void process(Uri audio, Uri lrc, String query, boolean quick, boolean autoSave) {
         LyricsClient.Result result;
         try {
             result = LyricsClient.fetch(getContentResolver(), audio, lrc, query, quick, this::progress);
@@ -139,6 +142,11 @@ public final class SyncService extends Service {
             String detail = error instanceof IOException && error.getMessage() != null
                     ? error.getMessage() : "Could not sync lyrics. Check your files and connection.";
             main.post(() -> finish(null, detail, false));
+            return;
+        }
+        if (!autoSave) {
+            boolean stored = LrcStorage.keepForRetry(this, result);
+            main.post(() -> finish(result, "Choose where to save " + result.filename, false, stored));
             return;
         }
         progress("Saving LRC…", -1);
@@ -216,7 +224,8 @@ public final class SyncService extends Service {
         String last = result != null && !saved && !stored
                 ? "The LRC could not be saved. Run the search or sync again." : title + "\n" + message;
         getSharedPreferences("sync", MODE_PRIVATE).edit()
-                .putString("last", last).putBoolean("retry", stored).apply();
+                .putString("last", last).putBoolean("retry", stored)
+                .putBoolean("prompt", result != null && !saved).apply();
         try {
             stopForeground(true);
             notifyIfAllowed(COMPLETE, notification(RESULT_CHANNEL).setContentTitle(title)

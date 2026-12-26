@@ -1,6 +1,6 @@
 # SyncYoLyrics
 
-Enter the song title and artist and choose **Find lyrics** to download timed lyrics. Android saves the result in **Downloads/SyncYoLyrics**. On desktop, choose a location in the save dialog.
+Enter the song title and artist and choose **Find lyrics** to download timed lyrics. Choose a folder and filename in the save dialog. On Android, both **Find lyrics** and **Sync lyrics** ask where to save by default. If you switch apps, tap the completion notification or reopen the app to choose a location. Canceling leaves **Save as…** available until you change the inputs, reset or start another request. Turn on **Auto-save** to save future results directly in **Downloads/SyncYoLyrics**. The app remembers the switch.
 
 ## Correct a song's timing
 

@@ -6,6 +6,8 @@ import android.app.Notification;
 import android.app.NotificationManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.SystemClock;
@@ -66,6 +68,8 @@ public class BackgroundTest {
             }
         });
         String query = "BackgroundTest" + SystemClock.elapsedRealtime();
+        SharedPreferences prefs = context.getSharedPreferences("sync", Context.MODE_PRIVATE);
+        prefs.edit().putBoolean("autoSave", true).apply();
         MainActivity screen = (MainActivity) test.startActivitySync(
                 new Intent(context, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
         test.waitForIdleSync();
@@ -92,6 +96,39 @@ public class BackgroundTest {
             } finally {
                 context.getContentResolver().delete(uri, null, null);
             }
+        }
+
+        // Reuse the test-only URL handler with the default save setting.
+        prefs.edit().remove("autoSave").apply();
+        test.runOnMainSync(() -> SyncService.clearFinished(context));
+        MainActivity manual = (MainActivity) test.startActivitySync(
+                new Intent(context, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        test.waitForIdleSync();
+        IntentFilter picker = new IntentFilter(Intent.ACTION_CREATE_DOCUMENT);
+        picker.addCategory(Intent.CATEGORY_OPENABLE);
+        picker.addDataType("*/*");
+        Instrumentation.ActivityMonitor monitor = test.addMonitor(picker,
+                new Instrumentation.ActivityResult(android.app.Activity.RESULT_CANCELED, null), true);
+        try {
+            test.runOnMainSync(() -> SyncService.start(manual, null, null, query, false));
+            long deadline = SystemClock.elapsedRealtime() + 10000;
+            while (monitor.getHits() == 0 && SystemClock.elapsedRealtime() < deadline) {
+                SystemClock.sleep(100);
+            }
+            test.waitForIdleSync();
+            assertEquals(1, monitor.getHits());
+            assertArrayEquals(LRC, LrcStorage.readRetry(context).content);
+            try (Cursor cursor = context.getContentResolver().query(downloads,
+                    new String[]{MediaStore.Downloads._ID}, MediaStore.Downloads.DISPLAY_NAME + "=?",
+                    new String[]{query + ".lrc"}, null)) {
+                assertFalse(cursor.moveToFirst());
+            }
+        } finally {
+            test.removeMonitor(monitor);
+            test.runOnMainSync(() -> {
+                SyncService.clearFinished(context);
+                manual.finishAndRemoveTask();
+            });
         }
     }
 

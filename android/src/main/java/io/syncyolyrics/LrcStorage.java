@@ -27,7 +27,7 @@ final class LrcStorage {
         return type == null ? "application/octet-stream" : type;
     }
 
-    // Keep one failed save across process death without retaining the recording.
+    // Keep the latest unsaved result across process death without retaining the recording.
     static boolean keepForRetry(Context context, LyricsClient.Result result) {
         try (DataOutputStream out = new DataOutputStream(
                 context.openFileOutput(RETRY_FILE, Context.MODE_PRIVATE))) {
