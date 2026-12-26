@@ -20,7 +20,6 @@ import java.net.HttpURLConnection;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.net.URL;
-import java.net.URLEncoder;
 import java.net.UnknownHostException;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -29,7 +28,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 
 final class LyricsClient {
     private static final String ALIGN = "https://syncyolyrics.onrender.com/align";
-    private static final String SEARCH = "https://lrclib.net/api/search?q=";
+    private static final String SEARCH = "https://lrclib.net/api/search?";
     private static final int BUFFER_SIZE = 32 * 1024;
     private static final int MAX_LYRICS_BYTES = 4 * 1024 * 1024;
     private static final int MAX_ERROR_BYTES = 16 * 1024;
@@ -56,7 +55,7 @@ final class LyricsClient {
 
     private static HttpURLConnection open(String url, int readTimeout) throws IOException {
         HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
-        connection.setRequestProperty("User-Agent", "SyncYoLyrics/1.4.0 (Android)");
+        connection.setRequestProperty("User-Agent", "SyncYoLyrics/1.4.1 (Android)");
         connection.setConnectTimeout(20_000);
         connection.setReadTimeout(readTimeout);
         connection.setInstanceFollowRedirects(false);
@@ -164,9 +163,10 @@ final class LyricsClient {
     }
 
     private static Result find(String query, long durationMs, String base, String reason) throws IOException {
-        if (cached == null || !cached.matches(query, durationMs)) {
+        if (cached != null && cached.matches(query, durationMs)) return cached.result(base, reason);
+        for (String params : CatalogMatch.searchParams(query)) {
             searchLimit.check();
-            HttpURLConnection connection = open(SEARCH + URLEncoder.encode(query, "UTF-8"), 30_000);
+            HttpURLConnection connection = open(SEARCH + params, 30_000);
             try {
                 connection.setRequestProperty("Accept", "application/json");
                 int status = connection.getResponseCode();
@@ -176,12 +176,16 @@ final class LyricsClient {
                 }
                 byte[] body = read(connection.getInputStream(), MAX_LYRICS_BYTES);
                 if (body == null) throw new IOException("Too many results. Include the artist name.");
-                cached = CatalogMatch.select(body, query, durationMs);
+                CatalogMatch match = CatalogMatch.select(body, query, durationMs);
+                if (match != null) {
+                    cached = match;
+                    return match.result(base, reason);
+                }
             } finally {
                 connection.disconnect();
             }
         }
-        return cached.result(base, reason);
+        throw new IOException("No timed lyrics found. Check the song title and artist.");
     }
 
     private static Result sync(ContentResolver resolver, Document recording, Uri lrc,
@@ -351,7 +355,7 @@ final class LyricsClient {
         return value == null || value.isEmpty() ? fallback : value;
     }
 
-    private static Result alignment(HttpURLConnection connection, byte[] content, String filename)
+    static Result alignment(HttpURLConnection connection, byte[] content, String filename)
             throws IOException {
         long shift;
         try {
@@ -369,7 +373,14 @@ final class LyricsClient {
         String detail = Character.toUpperCase(confidence.charAt(0)) + confidence.substring(1)
                 + " confidence · " + header(connection, "X-Matched-Lines", "?") + " of "
                 + header(connection, "X-Candidate-Lines", "?") + " matches agree";
-        if ("quick".equals(connection.getHeaderField("X-Sync-Mode"))) {
+        String mode = connection.getHeaderField("X-Sync-Mode");
+        if ("original".equals(mode)) {
+            title = "Original timing kept";
+            detail = "Timed lyrics found. Too few phrases matched to adjust the timing. "
+                    + "Use Earlier or Later if needed.";
+            filename = filename.replaceFirst("\\.aligned\\.lrc$", ".original.lrc");
+            tentative = true;
+        } else if ("quick".equals(mode)) {
             detail += "\nQuick sync found consistent timing across the recording.";
         }
         String difference = header(connection, "X-Duration-Difference-Seconds", "unknown");
@@ -377,7 +388,7 @@ final class LyricsClient {
             detail += "\nClosest LRCLIB track differs by " + difference + " s.";
             tentative = true;
         }
-        if (tentative) filename = filename.replace(".aligned.lrc", ".tentative.lrc");
+        if (tentative) filename = filename.replaceFirst("\\.aligned\\.lrc$", ".tentative.lrc");
         return new Result(content, title, detail, tentative, filename);
     }
 }

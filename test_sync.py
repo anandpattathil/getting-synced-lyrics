@@ -150,6 +150,56 @@ class MatchingTests(unittest.TestCase):
 
 
 class ApiTests(unittest.TestCase):
+    def test_unmatched_recording_keeps_timed_text_only_with_opt_in(self):
+        source = "[offset:125]\n" + lyrics()
+        with patch.object(main, "recording_duration", return_value=60), \
+                patch.object(main, "lookup", return_value=(source, 0.5)) as lookup, \
+                patch.object(main, "get_model"), \
+                patch.object(main, "transcribe", return_value=([("unrelated", 1)], None)):
+            audio = UploadFile(filename="song.mp3", file=io.BytesIO())
+            response = main.align_lyrics(audio, "Sample Example", None, True, True)
+            lookup.assert_called_once()
+            self.assertEqual(response.body, source.encode())
+            self.assertEqual(response.headers["X-Sync-Mode"], "original")
+            self.assertEqual(response.headers["X-Matched-Lines"], "0")
+            self.assertEqual(response.headers["X-Timing-Shift-Ms"], "0")
+            self.assertIn(".original.lrc", response.headers["Content-Disposition"])
+            with self.assertRaises(HTTPException) as error:
+                main.align_lyrics(audio, "Sample Example", None, False, False)
+            self.assertEqual(error.exception.status_code, 422)
+
+    def test_one_match_cannot_shift_eighty_lines(self):
+        source = lyrics() + "".join(f"\n[01:{i // 10:02}.{i % 10}0]other phrase {i}" for i in range(74))
+        with patch.object(main, "get_model"), \
+                patch.object(main, "transcribe", return_value=(transcript([2]), None)):
+            audio = UploadFile(filename="song.mp3", file=io.BytesIO())
+            uploaded = UploadFile(filename="song.lrc", file=io.BytesIO(source.encode()))
+            response = main.align_lyrics(audio, "", uploaded, True, False)
+            self.assertEqual(response.body, source.encode())
+            self.assertEqual(response.headers["X-Sync-Mode"], "original")
+            self.assertEqual(response.headers["X-Matched-Lines"], "1")
+            self.assertEqual(response.headers["X-Candidate-Lines"], "80")
+
+    def test_search_relaxes_only_after_a_miss(self):
+        original = Mock()
+        original.json.return_value = [{"syncedLyrics": None}]
+        match = Mock()
+        match.json.return_value = [{"syncedLyrics": lyrics()}]
+        with patch.object(main.requests, "get", side_effect=[original, match]) as get:
+            self.assertEqual(main.lookup("Way To You by MAAPS")[0], lyrics())
+            self.assertEqual(get.call_args.kwargs["params"], {"track_name": "Way To You", "artist_name": "MAAPS"})
+        with patch.object(main.requests, "get", return_value=match) as get:
+            main.lookup("Stand By Me")
+            get.assert_called_once()
+        self.assertEqual(list(main.search_queries("Song (Official Audio) Example.mp3"))[-1],
+                         {"q": "Song Example"})
+        with self.assertLogs(main.logger, level="ERROR"), \
+                patch.object(main.requests, "get", side_effect=main.requests.Timeout) as get, \
+                self.assertRaises(HTTPException) as error:
+            main.lookup("Song by Example")
+        self.assertEqual(error.exception.status_code, 502)
+        get.assert_called_once()
+
     def test_invalid_lrc_fails_before_loading_whisper(self):
         audio = UploadFile(filename="song.mp3", file=io.BytesIO())
         source = UploadFile(filename="song.lrc", file=io.BytesIO(b"no timestamps"))
@@ -317,6 +367,23 @@ def find_control(control, key):
 
 
 class AppTests(unittest.IsolatedAsyncioTestCase):
+    async def test_original_timing_is_labeled_and_savable(self):
+        page = SimpleNamespace(services=[], update=Mock(), add=Mock())
+        response = Mock(content=lyrics().encode(), headers={"X-Sync-Mode": "original",
+                        "X-Timing-Shift-Ms": "0", "X-Alignment-Confidence": "low"})
+        with patch.object(mobile.ft.FilePicker, "pick_files",
+                          return_value=[SimpleNamespace(name="sample.mp3", bytes=b"audio")]), \
+                patch.object(mobile.ft.FilePicker, "save_file", return_value=None) as save, \
+                patch.object(mobile.requests, "post", return_value=response):
+            mobile.main(page)
+            root = page.add.call_args.args[0]
+            find_control(root, "song_query").value = "Sample"
+            await find_control(root, "choose_audio").on_click(None)
+            await find_control(root, "submit").on_click(None)
+            self.assertEqual(find_control(root, "result_title").value, "Original timing kept")
+            await find_control(root, "save_result").on_click(None)
+            save.assert_awaited_once_with(file_name="sample.original.lrc", src_bytes=response.content)
+
     async def test_cancelled_search_save_can_be_retried_without_another_search(self):
         page = SimpleNamespace(services=[], update=Mock(), add=Mock())
         response = Mock(content=b"timed text")

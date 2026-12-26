@@ -3,6 +3,7 @@ from functools import lru_cache
 import logging
 import math
 import os
+import re
 from threading import Lock
 from time import monotonic
 from typing import Annotated
@@ -13,7 +14,7 @@ import requests
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import Response
 
-from alignment import LINE, candidate_votes, lyric_lines, match_lines, match_votes, tokens
+from alignment import LINE, NoPhraseMatch, candidate_votes, lyric_lines, match_lines, match_votes, tokens
 
 app = FastAPI()
 logger = logging.getLogger("uvicorn.error")
@@ -52,27 +53,48 @@ def reserve_alignment():
 @app.get("/")
 def home():
     return {"status": "Lyrics API is live. Go to /docs to test endpoints.",
-            "revision": "section-sync-v7"}
+            "revision": "original-timing-v8"}
 
 
-def lookup(query, duration=None):
-    logger.info("Searching LRCLIB; recording duration=%s", duration)
+def search_queries(query):
+    # Preserve literal titles like "Stand By Me" when they already match.
+    yield {"q": query}
+    cleaned = re.sub(r"(?i)\.(?:mp3(?:\.mpeg)?|lrc)$", "", query)
+    cleaned = re.sub(r"(?i)[(\[]\s*(?:official\s+)?(?:audio|music video|video|lyrics?|lyric video)\s*[)\]]",
+                     " ", cleaned)
+    cleaned = " ".join(cleaned.split())
+    if cleaned and cleaned != query:
+        yield {"q": cleaned}
+    parts = re.fullmatch(r"(.+) by (.+)", cleaned, re.IGNORECASE)
+    if parts:
+        yield {"track_name": parts[1], "artist_name": parts[2]}
+
+
+def catalog_search(params):
     try:
         response = requests.get(
-            "https://lrclib.net/api/search", params={"q": query},
+            "https://lrclib.net/api/search", params=params,
             headers={"User-Agent": "SyncYoLyrics/0.2"}, timeout=(10, 30),
         )
         response.raise_for_status()
         records = response.json()
         if not isinstance(records, list):
             raise ValueError("Unexpected LRCLIB response")
-        candidates = [item for item in records if isinstance(item, dict)
-                      and isinstance(item.get("syncedLyrics"), str)
-                      and LINE.search(item["syncedLyrics"])]
+        return [item for item in records if isinstance(item, dict)
+                and isinstance(item.get("syncedLyrics"), str)
+                and LINE.search(item["syncedLyrics"])]
     except (requests.RequestException, ValueError) as exc:
         logger.exception("Lyrics search failed")
         raise HTTPException(502, "The lyrics service could not complete the search.") from exc
-    if not candidates:
+
+
+def lookup(query, duration=None):
+    logger.info("Searching LRCLIB; recording duration=%s", duration)
+    for params in search_queries(query.strip()):
+        candidates = catalog_search(params)
+        if candidates:
+            break
+    else:
         logger.info("Lyrics search returned no matches")
         raise HTTPException(404, "Synced lyrics not found. Try including the artist name.")
     if duration is None:
@@ -309,23 +331,41 @@ def align_lyrics(audio: UploadFile = File(...), query: str = Form(""),
     model = get_model()
     try:
         result, stopped_early = sync_recording(model, audio.file, source, lines, quick and not mismatch)
+    except NoPhraseMatch as exc:
+        if not allow_tentative:
+            raise HTTPException(422, str(exc)) from exc
+        result = None
     except ValueError as exc:
         logger.warning("Alignment could not complete: %s", exc)
         raise HTTPException(422, str(exc)) from exc
     except Exception as exc:
         logger.exception("Audio transcription failed")
         raise HTTPException(422, "Could not transcribe this recording. Check that the MP3 plays correctly.") from exc
+    name = query or (audio.filename or "lyrics").rsplit(".", 1)[0]
+    duration_header = "unknown" if duration_difference is None else f"{duration_difference:.2f}"
+    # A lone match in a long track can be a repeated hook in a different verse.
+    # Return the original text, including any offset tags, without applying a guess.
+    line_count = len({stamp for stamp, _ in lines})
+    if result is None or (allow_tentative and result.matched_lines < 3 and line_count >= 20):
+        matched = result.matched_lines if result else 0
+        logger.info("Keeping original LRC timing with %d matching lines", matched)
+        return download(source, name, "original.lrc", {
+            "X-Sync-Mode": "original", "X-Alignment-Confidence": "low",
+            "X-Timing-Shift-Ms": "0", "X-Timing-Sections": "0",
+            "X-Matched-Lines": str(matched), "X-Candidate-Lines": str(line_count),
+            "X-Duration-Difference-Seconds": duration_header,
+        })
     if mismatch:
         result.confidence = "low"
     logger.info("Alignment finished in %.1f seconds; shift %d ms from %d lines; confidence %s",
                 monotonic() - started, result.shift_ms, result.matched_lines, result.confidence)
     if result.confidence != "high" and not allow_tentative:
         raise HTTPException(409, "A tentative offset was found. Update the app to review and save it.")
-    return download(result.text, query or (audio.filename or "lyrics").rsplit(".", 1)[0], "lrc", {
+    return download(result.text, name, "lrc", {
         "X-Timing-Shift-Ms": str(result.shift_ms), "X-Matched-Lines": str(result.matched_lines),
         "X-Candidate-Lines": str(result.candidate_lines), "X-Alignment-Confidence": result.confidence,
         "X-Offset-Spread-Ms": str(result.spread_ms),
         "X-Sync-Mode": "quick" if stopped_early else "full",
         "X-Timing-Sections": str(len(result.section_shifts)),
-        "X-Duration-Difference-Seconds": "unknown" if duration_difference is None else f"{duration_difference:.2f}",
+        "X-Duration-Difference-Seconds": duration_header,
     })

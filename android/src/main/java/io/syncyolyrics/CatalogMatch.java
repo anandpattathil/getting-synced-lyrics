@@ -7,11 +7,16 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.IOException;
+import java.io.UnsupportedEncodingException;
+import java.net.URLEncoder;
 import java.text.Normalizer;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -41,6 +46,23 @@ final class CatalogMatch {
 
     static boolean hasTiming(String text) {
         return TIMESTAMP.matcher(text).find();
+    }
+
+    static List<String> searchParams(String query) throws UnsupportedEncodingException {
+        List<String> searches = new ArrayList<>();
+        searches.add("q=" + URLEncoder.encode(query, "UTF-8"));
+        String clean = query.replaceFirst("(?i)\\.(?:mp3(?:\\.mpeg)?|lrc)$", "")
+                .replaceAll("(?i)[(\\[]\\s*(?:official\\s+)?(?:audio|music video|video|lyrics?|lyric video)\\s*[)\\]]", " ")
+                .replaceAll("\\s+", " ").trim();
+        if (!clean.isEmpty() && !clean.equals(query)) {
+            searches.add("q=" + URLEncoder.encode(clean, "UTF-8"));
+        }
+        Matcher parts = Pattern.compile("(?i)(.+) by (.+)").matcher(clean);
+        if (parts.matches()) {
+            searches.add("track_name=" + URLEncoder.encode(parts.group(1), "UTF-8")
+                    + "&artist_name=" + URLEncoder.encode(parts.group(2), "UTF-8"));
+        }
+        return searches;
     }
 
     private static Set<String> words(String value) {
@@ -79,7 +101,7 @@ final class CatalogMatch {
                 bestOverlap = overlap;
             }
         }
-        if (best == null) throw new IOException("No timed lyrics found. Check the song title and artist.");
+        if (best == null) return null;
         return new CatalogMatch(query, durationMs, best, bestDifference);
     }
 

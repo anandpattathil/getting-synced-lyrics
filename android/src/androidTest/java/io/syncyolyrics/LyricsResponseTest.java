@@ -41,7 +41,36 @@ public class LyricsResponseTest {
         LyricsClient.Result result = match.result("Test", null);
         assertEquals("Test.lrc", result.filename);
         assertArrayEquals("[00:05]correct".getBytes(UTF_8), result.content);
-        assertThrows(IOException.class, () -> CatalogMatch.select("[]".getBytes(UTF_8), "Song", 0));
+        assertNull(CatalogMatch.select("[]".getBytes(UTF_8), "Song", 0));
+    }
+
+    @Test
+    public void searchesLiteralNamesBeforeTryingTitleAndArtist() throws Exception {
+        assertEquals("q=Stand+By+Me", CatalogMatch.searchParams("Stand By Me").get(0));
+        assertEquals("q=Way+To+You+MAAPS",
+                CatalogMatch.searchParams("Way To You (Official Audio) MAAPS.mp3").get(1));
+        assertEquals("track_name=Way+To+You&artist_name=MAAPS",
+                CatalogMatch.searchParams("Way To You by MAAPS").get(1));
+    }
+
+    @Test
+    public void unverifiedTimingIsNotReportedAsAConfirmedZeroShift() throws Exception {
+        HttpURLConnection connection = new HttpURLConnection(new URL("http://localhost")) {
+            @Override public void connect() {}
+            @Override public void disconnect() {}
+            @Override public boolean usingProxy() { return false; }
+            @Override public String getHeaderField(String key) {
+                if ("X-Sync-Mode".equals(key)) return "original";
+                if ("X-Timing-Shift-Ms".equals(key)) return "0";
+                return null;
+            }
+        };
+        byte[] lrc = "[00:03.21]sample".getBytes(UTF_8);
+        LyricsClient.Result result = LyricsClient.alignment(connection, lrc, "Song.aligned.lrc");
+        assertTrue(result.tentative);
+        assertEquals("Original timing kept", result.title);
+        assertEquals("Song.original.lrc", result.filename);
+        assertArrayEquals(lrc, result.content);
     }
 
     @Test

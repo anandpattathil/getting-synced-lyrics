@@ -16,7 +16,7 @@ If audio sync returns HTTP 429, Android waits for the server’s Retry-After int
 
 Matching allows small word differences in each line's opening phrase and groups timing offsets within a 1.5-second range. Each lyric timestamp and audio occurrence contributes at most one vote per group. The largest group determines the shift, using its median offset. Repeated phrases can contribute when their timing supports the group. Single-word lines are a fallback and always produce tentative results.
 
-The app shows the timing correction and how many matched lines support it. Confidence reflects agreement, competing groups, timing spread and coverage across the lyrics. On desktop, high-confidence results open the save dialog automatically. Other results offer **Save tentative LRC**. If no phrases match, check the recording and song version.
+The app shows the timing correction and how many matched lines support it. When a timed LRC exists but speech recognition finds no matching phrases, both apps offer the original timestamps as an **.original.lrc** file. This also applies when fewer than three lines agree in a song with at least 20 distinct lyric timestamps. **Original timing kept** means the app could not verify the timing against your recording. On desktop, use **Save original LRC**. Android uses your usual save setting.
 
 ## Test and build
 
@@ -24,7 +24,7 @@ Install the server and app dependencies with `python -m pip install -r requireme
 
 The Android workflow runs on pushes to `main` or manually under **Actions → Build Android APK → Run workflow**. Download **app-release** from the completed run and extract `SyncYoLyrics.apk`. This native Android app uses the system file picker and streams uploads. It installs separately from the older Flet build. Each GitHub runner uses a temporary signing key, so future builds may require removing a previous native test build before installing. Saved LRC files stay in the folder you chose.
 
-To build locally, run `gradle assembleRelease` from `android/` with Gradle 8.9, JDK 17 and Android SDK 35. The Android app supports Android 6 and newer. The desktop interface runs from `mobile/main.py`. Check the server's home page for revision `section-sync-v7`. Older clients request a full scan.
+To build locally, run `gradle assembleRelease` from `android/` with Gradle 8.9, JDK 17 and Android SDK 35. The Android app supports Android 6 and newer. The desktop interface runs from `mobile/main.py`. Check the server's home page for revision `original-timing-v8`. Older clients request a full scan.
 
 ## Run the alignment server
 

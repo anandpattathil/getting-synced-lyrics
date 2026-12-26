@@ -227,12 +227,18 @@ def main(page: ft.Page):
                     matches = response.headers.get("X-Matched-Lines", "?")
                     candidates = response.headers.get("X-Candidate-Lines", "?")
                     detail = f"{confidence.capitalize()} confidence · {matches} of {candidates} matches agree"
-                    if response.headers.get("X-Sync-Mode") == "quick":
+                    original = response.headers.get("X-Sync-Mode") == "original"
+                    if original:
+                        filename = stem + ".original.lrc"
+                        detail = "Timed lyrics found. Too few phrases matched to adjust the timing."
+                    elif response.headers.get("X-Sync-Mode") == "quick":
                         detail += "\nQuick sync found consistent timing across the recording."
                     difference = response.headers.get("X-Duration-Difference-Seconds", "unknown")
                     if difference != "unknown" and float(difference) > 2:
                         detail += f"\nClosest LRCLIB track differs by {difference} s."
-                    if response.headers.get("X-Timing-Sections", "0") != "0":
+                    if original:
+                        result_title.value = "Original timing kept"
+                    elif response.headers.get("X-Timing-Sections", "0") != "0":
                         result_title.value = "Timing adjusted by section"
                     elif shift:
                         direction = "later" if shift > 0 else "earlier"
@@ -243,6 +249,8 @@ def main(page: ft.Page):
                     result_title.color = MINT if confidence == "high" else AMBER
                     result_detail.value = detail
                     save_button.content = "Save corrected LRC" if confidence == "high" else "Save tentative LRC"
+                    if original:
+                        save_button.content = "Save original LRC"
                     open_save = confidence == "high"
                 else:
                     result_title.value = "Timed lyrics found"

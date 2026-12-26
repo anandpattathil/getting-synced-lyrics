@@ -14,6 +14,10 @@ WORD = re.compile("<" + CLOCK + ">")
 OFFSET = re.compile(r"(?im)^\s*\[offset:\s*([+-]?\d+)\s*\]\s*$")
 
 
+class NoPhraseMatch(ValueError):
+    """A valid timed LRC was available, but its phrases could not be aligned."""
+
+
 class Vote(NamedTuple):
     delta: int
     stamp: int
@@ -196,7 +200,7 @@ def local_shift(stamp, sections):
 
 def match_votes(lrc, lines, offsets, sampled=False):
     if not offsets:
-        raise ValueError("No lyric phrases matched the recording. Check the lyrics and song version.")
+        raise NoPhraseMatch("No lyric phrases matched the recording. The original timed lyrics are available.")
     offsets.sort()
     deltas = [vote.delta for vote in offsets]
     clusters = []
