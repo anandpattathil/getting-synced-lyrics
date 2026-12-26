@@ -28,6 +28,8 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 final class LyricsClient {
     private static final String SERVER = "https://syncyolyrics.onrender.com";
     private static final int BUFFER_SIZE = 32 * 1024;
+    private static final int MAX_LYRICS_BYTES = 4 * 1024 * 1024;
+    private static final int MAX_ERROR_BYTES = 16 * 1024;
     private static final AtomicBoolean warmUpStarted = new AtomicBoolean();
 
     static final class Result {
@@ -85,12 +87,7 @@ final class LyricsClient {
         try {
             String name = sync ? upload(connection, resolver, audio, lrc, query, quick, progress) : query;
             if (sync) progress.update("Matching lyric timing…", -1);
-            int status = connection.getResponseCode();
-            if (status != 200) throw serverError(connection, status);
-            byte[] content = read(connection.getInputStream());
-            if (content.length == 0 || !header(connection, "Content-Type", "").startsWith("text/plain")) {
-                throw new IOException("The server returned no usable lyrics. Try again.");
-            }
+            byte[] content = readLyrics(connection);
             String stem = name.replaceAll("[^\\p{L}\\p{M}\\p{N} _-]", "").trim();
             if (stem.isEmpty()) stem = "lyrics";
             if (sync) return alignment(connection, content, stem + ".aligned.lrc");
@@ -193,30 +190,58 @@ final class LyricsClient {
         }
     }
 
-    private static byte[] read(InputStream stream) throws IOException {
+    static byte[] readLyrics(HttpURLConnection connection) throws IOException {
+        int status = connection.getResponseCode();
+        if (status != HttpURLConnection.HTTP_OK) throw serverError(connection, status);
+        if (!hasContentType(connection, "text/plain")) {
+            throw new IOException("The server returned an unexpected response. Try again in a minute.");
+        }
+        byte[] content = read(connection.getInputStream(), MAX_LYRICS_BYTES);
+        if (content == null) throw new IOException("The lyrics file exceeds the app's 4 MB limit.");
+        if (content.length == 0) {
+            throw new IOException("The server returned an empty lyrics file. Try again.");
+        }
+        return content;
+    }
+
+    private static boolean hasContentType(HttpURLConnection connection, String type) {
+        return type.equalsIgnoreCase(header(connection, "Content-Type", "").split(";", 2)[0].trim());
+    }
+
+    // Return null for oversized bodies without reading the rest of the stream.
+    private static byte[] read(InputStream stream, int limit) throws IOException {
         try (InputStream in = stream) {
             ByteArrayOutputStream result = new ByteArrayOutputStream();
             byte[] buffer = new byte[8192];
             int count;
             while ((count = in.read(buffer)) != -1) {
-                if (result.size() + count > 4 * 1024 * 1024) {
-                    throw new IOException("The lyrics response is too large to open.");
-                }
+                if (count > limit - result.size()) return null;
                 result.write(buffer, 0, count);
             }
             return result.toByteArray();
         }
     }
 
-    private static IOException serverError(HttpURLConnection connection, int status) throws IOException {
-        InputStream body = connection.getErrorStream();
-        if (body != null) {
-            try {
-                Object detail = new JSONObject(new String(read(body), UTF_8)).opt("detail");
-                if (detail instanceof String) return new IOException((String) detail);
-            } catch (JSONException ignored) {
-                // An upstream error page may contain HTML.
+    private static IOException serverError(HttpURLConnection connection, int status) {
+        if (hasContentType(connection, "application/json")) {
+            InputStream body = connection.getErrorStream();
+            if (body != null) {
+                try {
+                    byte[] data = read(body, MAX_ERROR_BYTES);
+                    if (data != null) {
+                        Object detail = new JSONObject(new String(data, UTF_8)).opt("detail");
+                        if (detail instanceof String && !((String) detail).trim().isEmpty()) {
+                            return new IOException((String) detail);
+                        }
+                    }
+                } catch (JSONException | IOException ignored) {
+                    // Keep the HTTP status if the server error body is malformed or unreadable.
+                }
             }
+        }
+        if (status == 502 || status == 503 || status == 504) {
+            return new IOException("The lyrics server is temporarily unavailable (HTTP "
+                    + status + "). Try again in a minute.");
         }
         return new IOException("The lyrics server returned HTTP " + status + ". Try again.");
     }
