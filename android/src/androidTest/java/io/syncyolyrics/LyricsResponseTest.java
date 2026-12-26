@@ -13,6 +13,38 @@ import static org.junit.Assert.*;
 
 public class LyricsResponseTest {
     @Test
+    public void respectsBothRetryAfterFormatsAndMissingHeader() throws Exception {
+        assertEquals(60000, LyricsClient.RateLimit.retryDelayMs(response(429, "text/html", null)));
+        assertEquals(120000, LyricsClient.RateLimit.retryDelayMs(retryAfter("120")));
+        assertEquals(90000, LyricsClient.RateLimit.retryDelayMs(retryAfter("Wed, 21 Oct 2015 07:29:30 GMT")));
+    }
+
+    private static HttpURLConnection retryAfter(String delay) throws IOException {
+        return new HttpURLConnection(new URL("http://localhost")) {
+            @Override public void connect() {}
+            @Override public void disconnect() {}
+            @Override public boolean usingProxy() { return false; }
+            @Override public String getHeaderField(String name) {
+                return "Date".equalsIgnoreCase(name) ? "Wed, 21 Oct 2015 07:28:00 GMT" : delay;
+            }
+        };
+    }
+
+    @Test
+    public void ignoresUntimedEntriesAndPrefersMatchingArtistWithinTolerance() throws Exception {
+        byte[] data = ("[{\"trackName\":\"Sample\",\"syncedLyrics\":null},"
+                + "{\"trackName\":\"Sample\",\"duration\":215,\"syncedLyrics\":\"[00:01]other\"},"
+                + "{\"trackName\":\"Sample\",\"artistName\":\"Example\",\"duration\":216,"
+                + "\"syncedLyrics\":\"[00:05]correct\"}]").getBytes(UTF_8);
+        CatalogMatch match = CatalogMatch.select(data, "Sample Example", 215000);
+        assertFalse(match.matches("Sample Example", 200000));
+        LyricsClient.Result result = match.result("Test", null);
+        assertEquals("Test.lrc", result.filename);
+        assertArrayEquals("[00:05]correct".getBytes(UTF_8), result.content);
+        assertThrows(IOException.class, () -> CatalogMatch.select("[]".getBytes(UTF_8), "Song", 0));
+    }
+
+    @Test
     public void htmlResponseIsRejectedBeforeReadingIt() throws Exception {
         IOException failure = assertThrows(IOException.class,
                 () -> LyricsClient.readLyrics(response(200, "text/html", null)));

@@ -1,0 +1,99 @@
+package io.syncyolyrics;
+
+import android.os.SystemClock;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.io.IOException;
+import java.text.Normalizer;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Locale;
+import java.util.Set;
+import java.util.regex.Pattern;
+
+import static java.nio.charset.StandardCharsets.UTF_8;
+
+/** One timed LRCLIB entry, selected using the server's two-second tolerance. */
+final class CatalogMatch {
+    private static final Pattern TIMESTAMP = Pattern.compile("\\[\\d+:[0-5]\\d(?:[.:]\\d{1,3})?\\]");
+    private final long fetchedAt = SystemClock.elapsedRealtime();
+    private final String query;
+    private final long durationMs;
+    private final String track;
+    private final byte[] content;
+    private final double difference;
+
+    private CatalogMatch(String query, long durationMs, JSONObject entry, double difference) {
+        this.query = query;
+        this.durationMs = durationMs;
+        this.difference = difference;
+        track = (entry.optString("trackName") + " " + entry.optString("artistName")).trim();
+        content = entry.optString("syncedLyrics").getBytes(UTF_8);
+    }
+
+    boolean matches(String search, long duration) {
+        return duration == durationMs && query.equalsIgnoreCase(search)
+                && SystemClock.elapsedRealtime() - fetchedAt < 10 * 60_000L;
+    }
+
+    static boolean hasTiming(String text) {
+        return TIMESTAMP.matcher(text).find();
+    }
+
+    private static Set<String> words(String value) {
+        String normalized = Normalizer.normalize(value, Normalizer.Form.NFKC)
+                .toLowerCase(Locale.ROOT).replaceAll("[’'\\u200c\\u200d]", "");
+        return new HashSet<>(Arrays.asList(normalized.split("[^\\p{L}\\p{N}\\p{M}]+")));
+    }
+
+    static CatalogMatch select(byte[] response, String query, long durationMs) throws IOException {
+        JSONArray entries;
+        try {
+            entries = new JSONArray(new String(response, UTF_8));
+        } catch (JSONException error) {
+            throw new IOException("Could not read results from LRCLIB.", error);
+        }
+        Set<String> wanted = words(query);
+        JSONObject best = null;
+        double bestDifference = Double.POSITIVE_INFINITY;
+        int bestOverlap = -1;
+        for (int i = 0; i < entries.length(); i++) {
+            JSONObject entry = entries.optJSONObject(i);
+            if (entry == null || !(entry.opt("syncedLyrics") instanceof String)
+                    || !hasTiming(entry.optString("syncedLyrics"))) continue;
+            double seconds = entry.optDouble("duration", 0);
+            double difference = durationMs > 0 && seconds > 0
+                    ? Math.abs(seconds - durationMs / 1000.0) : Double.POSITIVE_INFINITY;
+            Set<String> found = words(entry.optString("trackName") + " " + entry.optString("artistName"));
+            found.retainAll(wanted);
+            int overlap = found.size();
+            // Prefer title and artist when several versions are close in length.
+            int distanceOrder = Double.compare(Math.max(2, difference), Math.max(2, bestDifference));
+            if (distanceOrder < 0 || (distanceOrder == 0 && (overlap > bestOverlap
+                    || (overlap == bestOverlap && difference < bestDifference)))) {
+                best = entry;
+                bestDifference = difference;
+                bestOverlap = overlap;
+            }
+        }
+        if (best == null) throw new IOException("No timed lyrics found. Check the song title and artist.");
+        return new CatalogMatch(query, durationMs, best, bestDifference);
+    }
+
+    LyricsClient.Result result(String base, String syncFailure) {
+        boolean fallback = syncFailure != null;
+        boolean mismatch = durationMs > 0 && difference > 2;
+        String title = fallback ? "Original LRCLIB timing" : "Timed lyrics found";
+        String detail = track.isEmpty() ? query : track;
+        if (fallback) detail += "\n" + syncFailure + " Timing is unverified for this recording.";
+        if (mismatch) {
+            detail += Double.isInfinite(difference) ? "\nTrack length unavailable."
+                    : String.format(Locale.ROOT, "\nTrack length differs by %.1f s.", difference);
+        }
+        String suffix = fallback ? ".original.lrc" : mismatch ? ".tentative.lrc" : ".lrc";
+        return new LyricsClient.Result(content, title, detail, fallback || mismatch, base + suffix);
+    }
+}

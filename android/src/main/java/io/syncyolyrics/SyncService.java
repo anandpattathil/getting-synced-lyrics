@@ -78,13 +78,13 @@ public final class SyncService extends Service {
         context.getSystemService(NotificationManager.class).cancel(COMPLETE);
     }
 
-    static void start(Context context, Uri audio, Uri lrc, String query, boolean quick) {
+    static void start(Context context, Uri audio, Uri lrc, String query, boolean quick, long durationMs) {
         if (current != null && current.stage != null) return;
         Intent request = new Intent(context, SyncService.class)
                 .putExtra("autoSave", context.getSharedPreferences("sync", MODE_PRIVATE)
                         .getBoolean("autoSave", false))
                 .putExtra("audio", audio).putExtra("lyrics", lrc)
-                .putExtra("query", query).putExtra("quick", quick);
+                .putExtra("query", query).putExtra("quick", quick).putExtra("durationMs", durationMs);
         if (audio != null) {
             // Keep the picker grants with the service even if the task is dismissed.
             ClipData data = ClipData.newRawUri("MP3", audio);
@@ -120,6 +120,7 @@ public final class SyncService extends Service {
         String query = request.getStringExtra("query");
         boolean quick = request.getBooleanExtra("quick", true);
         boolean autoSave = request.getBooleanExtra("autoSave", false);
+        long durationMs = request.getLongExtra("durationMs", 0);
         if (current == null) current = new Job(audio != null);
         working = true;
         try {
@@ -130,29 +131,30 @@ public final class SyncService extends Service {
         }
         notifications.cancel(COMPLETE);
         wakeLock.acquire(20 * 60_000L);
-        worker.execute(() -> process(audio, lrc, query, quick, autoSave));
+        worker.execute(() -> process(audio, lrc, query, quick, autoSave, durationMs));
         return START_NOT_STICKY;
     }
 
-    private void process(Uri audio, Uri lrc, String query, boolean quick, boolean autoSave) {
+    private void process(Uri audio, Uri lrc, String query, boolean quick, boolean autoSave, long durationMs) {
         LyricsClient.Result result;
         try {
-            result = LyricsClient.fetch(getContentResolver(), audio, lrc, query, quick, this::progress);
+            result = LyricsClient.fetch(getContentResolver(), audio, lrc, query, quick, durationMs, this::progress);
         } catch (IOException | RuntimeException error) {
             String detail = error instanceof IOException && error.getMessage() != null
                     ? error.getMessage() : "Could not sync lyrics. Check your files and connection.";
             main.post(() -> finish(null, detail, false));
             return;
         }
+        String notice = result.tentative ? result.title + ". " : "";
         if (!autoSave) {
             boolean stored = LrcStorage.keepForRetry(this, result);
-            main.post(() -> finish(result, "Choose where to save " + result.filename, false, stored));
+            main.post(() -> finish(result, notice + "Choose where to save " + result.filename, false, stored));
             return;
         }
         progress("Saving LRC…", -1);
         try {
             String name = LrcStorage.save(getContentResolver(), result);
-            main.post(() -> finish(result, "Saved in Downloads/SyncYoLyrics/" + name, true));
+            main.post(() -> finish(result, notice + "Saved in Downloads/SyncYoLyrics/" + name, true));
         } catch (IOException | RuntimeException error) {
             boolean stored = LrcStorage.keepForRetry(this, result);
             main.post(() -> finish(result, "Could not save automatically. Choose a folder to save the LRC.",

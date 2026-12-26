@@ -56,11 +56,11 @@ public final class MainActivity extends Activity implements SyncService.Listener
     private static final int LILAC = 0xffc1b5ff, AMBER = 0xffffcf83, ERROR = 0xffffada6;
     private static final String UPLOAD_NOTICE = "Sync sends this MP3 to the server.";
 
-    // Waking the service must never delay a file read or upload.
-    private final ExecutorService worker = Executors.newFixedThreadPool(2);
+    private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private Uri audio, lyrics, deferredSave;
     private LyricsClient.Result pending;
-    private boolean warmingStarted, busy, resumed, startWhenResumed, restoring;
+    private boolean busy, resumed, startWhenResumed, restoring, lookupOnly;
+    private long durationMs;
     private SyncService.Job lastRendered;
     private ProgressBar bar;
 
@@ -72,7 +72,7 @@ public final class MainActivity extends Activity implements SyncService.Listener
     private String suggestedQuery = "";
     private Switch quick, autoSave;
     private Chronometer elapsed;
-    private Button reset, chooseAudio, chooseLyrics, removeLyrics, submit, save;
+    private Button reset, chooseAudio, chooseLyrics, removeLyrics, submit, findOnly, save;
     private Button earlier, later;
     private TextView adjustment;
     private int adjustmentMs;
@@ -101,7 +101,7 @@ public final class MainActivity extends Activity implements SyncService.Listener
         buildActions(page);
         setContentView(scroll);
         inputs = new View[]{reset, chooseAudio, chooseLyrics, removeLyrics, song, quick, submit, save,
-                earlier, later, autoSave};
+                earlier, later, autoSave, findOnly};
         if (state != null) {
             // Restoring fields fires their change listeners. Keep the service's
             // result if the job finished while this activity was being recreated.
@@ -157,6 +157,7 @@ public final class MainActivity extends Activity implements SyncService.Listener
         expand(header, name);
         reset = button("Reset", MINT, Color.TRANSPARENT, v -> {
             audio = lyrics = null;
+            durationMs = 0;
             song.setText("");
             quick.setChecked(true);
             clearResult();
@@ -207,7 +208,7 @@ public final class MainActivity extends Activity implements SyncService.Listener
         song.setPadding(dp(14), dp(14), dp(14), dp(14));
         song.setOnEditorActionListener((view, action, event) -> {
             if (action != EditorInfo.IME_ACTION_SEARCH) return false;
-            fetch();
+            fetch(false);
             return true;
         });
         song.addTextChangedListener(new TextWatcher() {
@@ -266,9 +267,11 @@ public final class MainActivity extends Activity implements SyncService.Listener
         add(page, autoSave, 12);
         add(page, location, 0);
 
-        submit = button("Find lyrics", 0xff08251f, MINT, v -> fetch());
+        submit = button("Find lyrics", 0xff08251f, MINT, v -> fetch(false));
         submit.setMinHeight(dp(52));
         add(page, submit, 18);
+        findOnly = button("Find lyrics without uploading", LILAC, Color.TRANSPARENT, v -> fetch(true));
+        add(page, findOnly, 4);
 
         progress = card();
         LinearLayout row = row();
@@ -322,6 +325,7 @@ public final class MainActivity extends Activity implements SyncService.Listener
         fileRow.setVisibility(lyrics == null ? GONE : VISIBLE);
         song.setVisibility(lyrics == null ? VISIBLE : GONE);
         quickRow.setVisibility(audio == null ? GONE : VISIBLE);
+        findOnly.setVisibility(audio != null && lyrics == null ? VISIBLE : GONE);
         submit.setText(audio == null && lyrics == null ? "Find lyrics" : "Sync lyrics");
         updateReset();
     }
@@ -445,7 +449,7 @@ public final class MainActivity extends Activity implements SyncService.Listener
         runJob("Opening file…", () -> {
             ContentResolver resolver = getContentResolver();
             LyricsClient.Document file = new LyricsClient.Document(resolver, uri);
-            String query = recording ? recordingQuery(file) : "";
+            RecordingInfo info = recording ? recordingInfo(file) : null;
             if (!recording && !file.name.toLowerCase(Locale.ROOT).endsWith(".lrc")) {
                 String type = resolver.getType(uri);
                 if (!"application/lrc".equals(type) && !"application/x-lrc".equals(type)
@@ -457,14 +461,11 @@ public final class MainActivity extends Activity implements SyncService.Listener
                 if (recording) {
                     audio = uri;
                     String entered = song.getText().toString().trim();
-                    if (entered.isEmpty() || entered.equals(suggestedQuery)) song.setText(query);
-                    suggestedQuery = query;
+                    if (entered.isEmpty() || entered.equals(suggestedQuery)) song.setText(info.query);
+                    suggestedQuery = info.query;
+                    durationMs = info.durationMs;
                     audioName.setText(file.name);
                     audioHint.setText(size + UPLOAD_NOTICE);
-                    if (!warmingStarted) {
-                        warmingStarted = true;
-                        worker.execute(LyricsClient::warmUp);
-                    }
                 } else {
                     lyrics = uri;
                     lyricsName.setText(file.name);
@@ -474,7 +475,13 @@ public final class MainActivity extends Activity implements SyncService.Listener
         });
     }
 
-    private String recordingQuery(LyricsClient.Document file) throws IOException {
+    private static final class RecordingInfo {
+        String query = "";
+        long durationMs;
+    }
+
+    private RecordingInfo recordingInfo(LyricsClient.Document file) throws IOException {
+        RecordingInfo info = new RecordingInfo();
         String name = file.name.toLowerCase(Locale.ROOT);
         String type = getContentResolver().getType(file.uri);
         boolean mp3 = name.endsWith(".mp3") || "audio/mpeg".equals(type) || "audio/mp3".equals(type);
@@ -488,6 +495,8 @@ public final class MainActivity extends Activity implements SyncService.Listener
             mp3 |= "audio/mpeg".equals(detected) || "audio/mp3".equals(detected);
             title = tags.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE);
             artist = tags.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST);
+            String duration = tags.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
+            if (duration != null) info.durationMs = Math.max(0, Long.parseLong(duration));
         } catch (RuntimeException ignored) {
             // Some providers expose only a stream, without a seekable descriptor.
         } finally {
@@ -503,12 +512,15 @@ public final class MainActivity extends Activity implements SyncService.Listener
             }
         }
         if (!mp3) throw new IOException("Choose an MP3 audio file.");
-        if (title == null || title.trim().isEmpty()) return "";
-        return (title.trim() + " " + (artist == null ? "" : artist.trim())).trim();
+        if (title != null && !title.trim().isEmpty()) {
+            info.query = (title.trim() + " " + (artist == null ? "" : artist.trim())).trim();
+        }
+        return info;
     }
 
-    private void fetch() {
+    private void fetch(boolean withoutUpload) {
         if (busy) return;
+        lookupOnly = withoutUpload;
         String query = lyrics == null ? song.getText().toString().trim() : "";
         if (lyrics != null && audio == null) {
             message("Choose the MP3 that goes with this LRC.", true);
@@ -547,7 +559,8 @@ public final class MainActivity extends Activity implements SyncService.Listener
     private void startTransfer() {
         startWhenResumed = false;
         try {
-            SyncService.start(this, audio, lyrics, song.getText().toString().trim(), quick.isChecked());
+            SyncService.start(this, lookupOnly ? null : audio, lyrics, song.getText().toString().trim(),
+                    quick.isChecked(), durationMs);
         } catch (IllegalStateException | SecurityException failure) {
             message("Could not start background sync. Try again with the app open.", true);
         }
@@ -678,6 +691,8 @@ public final class MainActivity extends Activity implements SyncService.Listener
     protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
         out.putParcelable("audio", audio);
+        out.putLong("durationMs", durationMs);
+        out.putBoolean("lookupOnly", lookupOnly);
         out.putParcelable("lyrics", lyrics);
         out.putString("audioName", audioName.getText().toString());
         out.putString("audioHint", audioHint.getText().toString());
@@ -699,6 +714,8 @@ public final class MainActivity extends Activity implements SyncService.Listener
 
     private void restoreInputs(Bundle state) {
         audio = state.getParcelable("audio");
+        durationMs = state.getLong("durationMs");
+        lookupOnly = state.getBoolean("lookupOnly");
         lyrics = state.getParcelable("lyrics");
         audioName.setText(state.getString("audioName"));
         audioHint.setText(state.getString("audioHint"));

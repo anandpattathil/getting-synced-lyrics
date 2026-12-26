@@ -3,6 +3,7 @@ package io.syncyolyrics;
 import android.content.ContentResolver;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.SystemClock;
 import android.provider.OpenableColumns;
 
 import org.json.JSONException;
@@ -16,21 +17,26 @@ import java.io.OutputStream;
 import java.math.BigDecimal;
 import java.net.ConnectException;
 import java.net.HttpURLConnection;
+import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.net.UnknownHostException;
 import java.util.UUID;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.TimeUnit;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 final class LyricsClient {
-    private static final String SERVER = "https://syncyolyrics.onrender.com";
+    private static final String ALIGN = "https://syncyolyrics.onrender.com/align";
+    private static final String SEARCH = "https://lrclib.net/api/search?q=";
     private static final int BUFFER_SIZE = 32 * 1024;
     private static final int MAX_LYRICS_BYTES = 4 * 1024 * 1024;
     private static final int MAX_ERROR_BYTES = 16 * 1024;
-    private static final AtomicBoolean warmUpStarted = new AtomicBoolean();
+    private static final RateLimit syncLimit = new RateLimit("Audio sync");
+    private static final RateLimit searchLimit = new RateLimit("LRCLIB");
+    // SyncService runs one job at a time. Retain only the last valid catalog match.
+    private static CatalogMatch cached;
 
     static final class Result {
         final byte[] content;
@@ -48,27 +54,57 @@ final class LyricsClient {
         }
     }
 
-    private static HttpURLConnection open(String path, int readTimeout) throws IOException {
-        HttpURLConnection connection = (HttpURLConnection) new URL(SERVER + path).openConnection();
-        connection.setConnectTimeout(120_000);
+    private static HttpURLConnection open(String url, int readTimeout) throws IOException {
+        HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
+        connection.setRequestProperty("User-Agent", "SyncYoLyrics/1.4.0 (Android)");
+        connection.setConnectTimeout(20_000);
         connection.setReadTimeout(readTimeout);
         connection.setInstanceFollowRedirects(false);
         connection.setUseCaches(false);
         return connection;
     }
 
-    static void warmUp() {
-        if (!warmUpStarted.compareAndSet(false, true)) return;
-        try {
-            HttpURLConnection connection = open("/warmup", 90_000);
-            try {
-                connection.getResponseCode();
-            } finally {
-                connection.disconnect();
-            }
-        } catch (IOException | SecurityException ignored) {
-            // The user's actual request can still succeed when connectivity returns.
+    static final class RateLimit {
+        private final String service;
+        private long limitedAt;
+        private long delayMs;
+
+        RateLimit(String service) {
+            this.service = service;
         }
+
+        void check() throws IOException {
+            long remaining = delayMs - (SystemClock.elapsedRealtime() - limitedAt);
+            if (remaining > 0) {
+                throw new Unavailable(service + " is rate-limited (HTTP 429). Try again in "
+                        + (1 + (remaining - 1) / 1000) + " s.");
+            }
+        }
+
+        void checkResponse(HttpURLConnection connection, int status) throws IOException {
+            if (status != 429) return;
+            delayMs = retryDelayMs(connection);
+            limitedAt = SystemClock.elapsedRealtime();
+            check();
+        }
+
+        static long retryDelayMs(HttpURLConnection connection) {
+            String value = header(connection, "Retry-After", "").trim();
+            try {
+                long seconds = Long.parseLong(value);
+                if (seconds >= 0) return TimeUnit.SECONDS.toMillis(Math.max(1, seconds));
+            } catch (NumberFormatException ignored) {
+                // Retry-After can also be an HTTP date, relative to the server's Date.
+                long until = connection.getHeaderFieldDate("Retry-After", 0);
+                long now = connection.getHeaderFieldDate("Date", System.currentTimeMillis());
+                if (until > now) return until - now;
+            }
+            return 60_000;
+        }
+    }
+
+    private static final class Unavailable extends IOException {
+        Unavailable(String message) { super(message); }
     }
 
     interface Progress {
@@ -76,36 +112,92 @@ final class LyricsClient {
     }
 
     static Result fetch(ContentResolver resolver, Uri audio, Uri lrc, String query, boolean quick,
-                        Progress progress)
+                        long durationMs, Progress progress)
             throws IOException {
         query = query == null || lrc != null ? "" : query.trim();
         if (audio == null && lrc != null) throw new IOException("Choose the MP3 for this LRC.");
         if (query.isEmpty() && lrc == null) throw new IOException("Enter a song title and artist.");
-        boolean sync = audio != null;
-        String path = sync ? "/align" : "/download?query=" + URLEncoder.encode(query, "UTF-8");
-        HttpURLConnection connection = open(path, sync ? 900_000 : 90_000);
         try {
-            String name = sync ? upload(connection, resolver, audio, lrc, query, quick, progress) : query;
-            if (sync) progress.update("Matching lyric timing…", -1);
-            byte[] content = readLyrics(connection);
-            String stem = name.replaceAll("[^\\p{L}\\p{M}\\p{N} _-]", "").trim();
-            if (stem.isEmpty()) stem = "lyrics";
-            if (sync) return alignment(connection, content, stem + ".aligned.lrc");
-            String filename = stem + ".lrc";
-            return new Result(content, "Timed lyrics found", filename, false, filename);
+            if (audio == null) return find(query, durationMs, stem(query), null);
+            Document recording = new Document(resolver, audio);
+            String name = recording.name.replaceFirst("(?i)\\.mp3\\.mpeg$", ".mp3");
+            int dot = name.lastIndexOf('.');
+            String base = stem(dot > 0 ? name.substring(0, dot) : name);
+            String reason;
+            try {
+                syncLimit.check();
+                return sync(resolver, recording, lrc, query, quick, base, progress);
+            } catch (Unavailable error) {
+                reason = error.getMessage();
+            } catch (SocketException | SocketTimeoutException | UnknownHostException error) {
+                reason = "Could not reach audio sync.";
+            }
+            // Never repeat an MP3 POST automatically. Only the search terms go to LRCLIB.
+            if (lrc != null) {
+                InputStream stream = resolver.openInputStream(lrc);
+                if (stream == null) throw new IOException("Could not open your LRC.");
+                byte[] data = read(stream, MAX_LYRICS_BYTES);
+                if (data == null || !CatalogMatch.hasTiming(new String(data, UTF_8))) {
+                    throw new IOException(reason + " Choose a timed LRC under 4 MB.");
+                }
+                return new Result(data, "Original LRC timing", reason + " Adjust with Earlier or Later.",
+                        true, base + ".original.lrc");
+            }
+            progress.update("Looking for timed lyrics on LRCLIB…", -1);
+            try {
+                return find(query, durationMs, base, reason);
+            } catch (IOException error) {
+                throw new IOException(reason + " " + error.getMessage(), error);
+            }
         } catch (SocketTimeoutException e) {
-            throw new IOException("The request timed out. Check your connection and try again.", e);
+            throw new IOException("The lyrics search timed out. Check your connection and try again.", e);
         } catch (UnknownHostException | ConnectException e) {
-            throw new IOException("Could not connect to the lyrics server. Check your internet connection.", e);
+            throw new IOException("Could not connect to LRCLIB. Check your internet connection.", e);
         } catch (SecurityException e) {
             throw new IOException("File access expired. Choose the files again.", e);
+        }
+    }
+
+    private static String stem(String name) {
+        String clean = name.replaceAll("[^\\p{L}\\p{M}\\p{N} _-]", "").trim();
+        return clean.isEmpty() ? "lyrics" : clean;
+    }
+
+    private static Result find(String query, long durationMs, String base, String reason) throws IOException {
+        if (cached == null || !cached.matches(query, durationMs)) {
+            searchLimit.check();
+            HttpURLConnection connection = open(SEARCH + URLEncoder.encode(query, "UTF-8"), 30_000);
+            try {
+                connection.setRequestProperty("Accept", "application/json");
+                int status = connection.getResponseCode();
+                searchLimit.checkResponse(connection, status);
+                if (status != 200 || !hasContentType(connection, "application/json")) {
+                    throw new IOException("LRCLIB could not return matches (HTTP " + status + ").");
+                }
+                byte[] body = read(connection.getInputStream(), MAX_LYRICS_BYTES);
+                if (body == null) throw new IOException("Too many results. Include the artist name.");
+                cached = CatalogMatch.select(body, query, durationMs);
+            } finally {
+                connection.disconnect();
+            }
+        }
+        return cached.result(base, reason);
+    }
+
+    private static Result sync(ContentResolver resolver, Document recording, Uri lrc,
+                               String query, boolean quick, String base, Progress progress) throws IOException {
+        HttpURLConnection connection = open(ALIGN, 900_000);
+        try {
+            upload(connection, resolver, recording, lrc, query, quick, progress);
+            progress.update("Matching lyric timing…", -1);
+            return alignment(connection, readLyrics(connection), base + ".aligned.lrc");
         } finally {
             connection.disconnect();
         }
     }
 
-    private static String upload(HttpURLConnection connection, ContentResolver resolver,
-                                 Uri audio, Uri lrc, String query, boolean quick, Progress progress)
+    private static void upload(HttpURLConnection connection, ContentResolver resolver,
+                               Document recording, Uri lrc, String query, boolean quick, Progress progress)
             throws IOException {
         String boundary = UUID.randomUUID().toString();
         String field = "--" + boundary + "\r\nContent-Disposition: form-data; name=\"";
@@ -119,7 +211,6 @@ final class LyricsClient {
                 + "lrc\"; filename=\"lyrics.lrc\"\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n")
                 .getBytes(UTF_8);
         byte[] end = ("\r\n--" + boundary + "--\r\n").getBytes(UTF_8);
-        Document recording = new Document(resolver, audio);
         Document lyrics = lrc == null ? null : new Document(resolver, lrc);
         long lyricsSize = lyrics == null ? 0 : lyrics.size;
         connection.setRequestMethod("POST");
@@ -139,10 +230,17 @@ final class LyricsClient {
                 lyrics.writeTo(resolver, out, null);
             }
             out.write(end);
+        } catch (IOException failure) {
+            // A gateway can reject a streaming request before the last byte is written.
+            int status;
+            try {
+                status = connection.getResponseCode();
+            } catch (IOException noResponse) {
+                throw failure;
+            }
+            syncLimit.checkResponse(connection, status);
+            throw failure;
         }
-        String name = recording.name.replaceFirst("(?i)\\.mp3\\.mpeg$", ".mp3");
-        int dot = name.lastIndexOf('.');
-        return dot > 0 ? name.substring(0, dot) : name;
     }
 
     static final class Document {
@@ -192,9 +290,10 @@ final class LyricsClient {
 
     static byte[] readLyrics(HttpURLConnection connection) throws IOException {
         int status = connection.getResponseCode();
+        syncLimit.checkResponse(connection, status);
         if (status != HttpURLConnection.HTTP_OK) throw serverError(connection, status);
         if (!hasContentType(connection, "text/plain")) {
-            throw new IOException("The server returned an unexpected response. Try again in a minute.");
+            throw new Unavailable("The server returned an unexpected response. Try again in a minute.");
         }
         byte[] content = read(connection.getInputStream(), MAX_LYRICS_BYTES);
         if (content == null) throw new IOException("The lyrics file exceeds the app's 4 MB limit.");
@@ -231,6 +330,7 @@ final class LyricsClient {
                     if (data != null) {
                         Object detail = new JSONObject(new String(data, UTF_8)).opt("detail");
                         if (detail instanceof String && !((String) detail).trim().isEmpty()) {
+                            if (status == 503 || status == 504) return new Unavailable((String) detail);
                             return new IOException((String) detail);
                         }
                     }
@@ -240,7 +340,7 @@ final class LyricsClient {
             }
         }
         if (status == 502 || status == 503 || status == 504) {
-            return new IOException("The lyrics server is temporarily unavailable (HTTP "
+            return new Unavailable("The lyrics server is temporarily unavailable (HTTP "
                     + status + "). Try again in a minute.");
         }
         return new IOException("The lyrics server returned HTTP " + status + ". Try again.");
