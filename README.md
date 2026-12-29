@@ -10,6 +10,8 @@ On Android, allow notifications to see upload progress, elapsed time during matc
 
 Android searches LRCLIB directly for **Find lyrics**. With an MP3 selected, **Find lyrics without uploading** sends only the search text to LRCLIB and uses the duration on your phone to pick a version. Among tracks within two seconds of your recording, it prefers the closest title and artist match, then the closest duration. The app keeps the last match in memory for ten minutes.
 
+For **Sync lyrics**, a long title with promotional labels or duplicate artist credits can lead to uneven timestamps. If the matching lines disagree by more than a second after a full scan, the server can try one shorter search. It reuses the same transcription and compares the same phrases in both versions. It switches only when the alternative is close in duration, has more consistent timing and puts at least two additional distinct phrase starts within 0.45 seconds of the vocals. If the extra search fails, the first result is kept. **Open LRC** always uses your file.
+
 If audio sync returns HTTP 429, Android waits for the server’s Retry-After interval before allowing another upload, defaulting to 60 seconds when unspecified. It offers the original timed lyrics from LRCLIB or your supplied LRC for manual adjustment. These files end in `.original.lrc` and use the original timestamps. Only **Sync lyrics** can check timing against the recording. A supplied LRC skips the catalog search.
 
 **Quick sync** is on by default in the new apps. For eligible recordings of at least 100 seconds, the server checks two lyric-rich sections of up to 30 seconds each. On longer recordings it can check a third section if needed. Both halves of the lyrics must support the same adjustment with high confidence, at least five distinct matching phrases, at least 80% agreement and at most 450 ms of spread. When the evidence is weak, the server scans the remaining audio and reuses the sampled words. Short songs, sparse lyrics and known duration mismatches go straight to a full scan. Turn off Quick sync to check an edited recording in one continuous pass. Both modes upload the complete MP3.
@@ -24,7 +26,7 @@ Install the server and app dependencies with `python -m pip install -r requireme
 
 The Android workflow runs on pushes to `main` or manually under **Actions → Build Android APK → Run workflow**. Download **app-release** from the completed run and extract `SyncYoLyrics.apk`. This native Android app uses the system file picker and streams uploads. It installs separately from the older Flet build. Each GitHub runner uses a temporary signing key, so future builds may require removing a previous native test build before installing. Saved LRC files stay in the folder you chose.
 
-To build locally, run `gradle assembleRelease` from `android/` with Gradle 8.9, JDK 17 and Android SDK 35. The Android app supports Android 6 and newer. The desktop interface runs from `mobile/main.py`. Check the server's home page for revision `original-timing-v8`. Older clients request a full scan.
+To build locally, run `gradle assembleRelease` from `android/` with Gradle 8.9, JDK 17 and Android SDK 35. The Android app supports Android 6 and newer. The desktop interface runs from `mobile/main.py`. Check the server's home page for revision `catalog-timing-v9`. Older clients request a full scan.
 
 ## Run the alignment server
 

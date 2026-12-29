@@ -57,6 +57,7 @@ class AlignmentResult:
     coverage: float = 0
     unique_matches: int = 0
     section_shifts: tuple = ()
+    close_phrases: frozenset = frozenset()
 
 
 def lyric_lines(lrc):
@@ -277,8 +278,12 @@ def match_votes(lrc, lines, offsets, sampled=False):
                 or any(len({v.phrase for v in side}) < 2 or not any(v.onset for v in side)
                        for side in (early, late))):
             confidence = "low"
+    # Count direct starts close to the applied shift once per distinct phrase.
+    # Use the raw shift here, before accounting for the player's offset tag.
+    close_phrases = frozenset(v.phrase for v in direct
+                              if len(v.phrase) >= 3 and abs(v.delta - shift) <= 450)
     return AlignmentResult(result, reported_shift, len(winning), candidate_lines, confidence,
-                           spread, coverage, len(unique_matches), sections)
+                           spread, coverage, len(unique_matches), sections, close_phrases)
 
 
 def phrase_similarity(phrase, stream, start):

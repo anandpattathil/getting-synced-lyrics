@@ -22,6 +22,7 @@ alignment_lock = Lock()
 model_lock = Lock()
 SAMPLE_RATE = 16000
 WINDOW = 30
+MEDIA_LABEL = re.compile(r"[(\[]\s*(?:official\s+)?(?:audio|music video|video|lyrics?|lyric video)\s*[)\]]", re.I)
 
 
 @app.middleware("http")
@@ -53,15 +54,14 @@ def reserve_alignment():
 @app.get("/")
 def home():
     return {"status": "Lyrics API is live. Go to /docs to test endpoints.",
-            "revision": "original-timing-v8"}
+            "revision": "catalog-timing-v9"}
 
 
 def search_queries(query):
     # Preserve literal titles like "Stand By Me" when they already match.
     yield {"q": query}
     cleaned = re.sub(r"(?i)\.(?:mp3(?:\.mpeg)?|lrc)$", "", query)
-    cleaned = re.sub(r"(?i)[(\[]\s*(?:official\s+)?(?:audio|music video|video|lyrics?|lyric video)\s*[)\]]",
-                     " ", cleaned)
+    cleaned = MEDIA_LABEL.sub(" ", cleaned)
     cleaned = " ".join(cleaned.split())
     if cleaned and cleaned != query:
         yield {"q": cleaned}
@@ -70,11 +70,11 @@ def search_queries(query):
         yield {"track_name": parts[1], "artist_name": parts[2]}
 
 
-def catalog_search(params):
+def catalog_search(params, timeout=(10, 30)):
     try:
         response = requests.get(
             "https://lrclib.net/api/search", params=params,
-            headers={"User-Agent": "SyncYoLyrics/0.2"}, timeout=(10, 30),
+            headers={"User-Agent": "SyncYoLyrics/0.2"}, timeout=timeout,
         )
         response.raise_for_status()
         records = response.json()
@@ -97,6 +97,10 @@ def lookup(query, duration=None):
     else:
         logger.info("Lyrics search returned no matches")
         raise HTTPException(404, "Synced lyrics not found. Try including the artist name.")
+    return choose_track(candidates, query, duration)
+
+
+def choose_track(candidates, query, duration):
     if duration is None:
         return candidates[0]["syncedLyrics"], None
     timed = [item for item in candidates if isinstance(item.get("duration"), (int, float))
@@ -116,6 +120,55 @@ def lookup(query, duration=None):
     difference = abs(best["duration"] - duration)
     logger.info("Selected LRCLIB track %s; duration difference %.2f seconds", best.get("id"), difference)
     return best["syncedLyrics"], difference
+
+
+def recording_query(query):
+    """Remove promotional labels and duplicate credits, keeping subtitles and editions."""
+    cleaned = MEDIA_LABEL.sub(" ", query)
+    cleaned = re.sub(r"(?i)\[(?:the )?official [^\[\]]{0,100}\b(?:song|anthem)\]", " ", cleaned)
+    credit = re.search(r"(?i)\((?:ft|feat|featuring)\.?\s+([^()]+)\)", cleaned)
+    if credit:
+        rest = cleaned[:credit.start()] + " " + cleaned[credit.end():]
+        if set(tokens(credit[1])).issubset(tokens(cleaned[credit.end():])):
+            cleaned = rest.replace("/", " ")
+    return " ".join(cleaned.split())
+
+
+def compare_timing(query, duration, lines, result, words, difference):
+    """Try one alternate catalog entry against the same full transcription."""
+    if result.spread_ms <= 1000 or result.section_shifts:
+        return result, difference
+    cleaned = recording_query(query)
+    if not cleaned or cleaned == " ".join(query.split()):
+        return result, difference
+    original = {phrase for _, phrase in lines if len(phrase) >= 3}
+    if len(original) < 5:
+        return result, difference
+    try:
+        candidates = catalog_search({"q": cleaned}, timeout=(2, 3))
+        if not candidates:
+            return result, difference
+        source, gap = choose_track(candidates, cleaned, duration)
+        if gap is None or gap > 2:
+            return result, difference
+        other_lines = lyric_lines(source)
+        # Compare the same distinct phrases. Splitting lines or repeating a
+        # chorus must not win, nor should a different version with a shared hook.
+        other = {phrase for _, phrase in other_lines if len(phrase) >= 3}
+        shared = original & other
+        if len(shared) < max(5, 0.7 * max(len(original), len(other))):
+            return result, difference
+        alternative = match_lines(source, other_lines, words)
+    except (HTTPException, ValueError):
+        # An unavailable catalog or unusable alternate must not lose a valid sync.
+        return result, difference
+    before = len(shared & result.close_phrases)
+    after = len(shared & alternative.close_phrases)
+    if (alternative.confidence != "low" and alternative.coverage >= 0.4
+            and after >= max(5, before + 2) and alternative.spread_ms < result.spread_ms):
+        logger.info("Alternate timing improved close phrase starts from %d to %d", before, after)
+        return alternative, gap
+    return result, difference
 
 
 def recording_duration(audio):
@@ -255,17 +308,18 @@ def extra_window(starts, groups, duration):
 
 
 def sync_recording(model, file, source, lines, quick):
+    """Return the alignment and reusable words, or None for an early stop."""
     starts = sample_starts(lines) if quick else None
     if not starts:
         words, _ = transcribe(model, file)
-        return match_lines(source, lines, words), False
+        return match_lines(source, lines, words), words
 
     # Decode once. On an uncertain result, fill only the gaps between clips.
     audio = decode_recording(file)
     duration = len(audio) / SAMPLE_RATE
     if duration < 100 or starts[1] + 15 > duration:
         words, _ = transcribe(model, audio)
-        return match_lines(source, lines, words), False
+        return match_lines(source, lines, words), words
 
     def clip(start, end, language):
         samples = audio[start * SAMPLE_RATE:end * SAMPLE_RATE]
@@ -290,7 +344,7 @@ def sync_recording(model, file, source, lines, quick):
         if len(sections) >= 2:
             result = sampled_result(source, lines, groups)
             if result is not None:
-                return result, True
+                return result, None
 
     words = []
     cursor = 0
@@ -303,7 +357,7 @@ def sync_recording(model, file, source, lines, quick):
     if cursor < duration:
         more, _ = clip(cursor, math.ceil(duration), language)
         words.extend(more)
-    return match_lines(source, lines, words), False
+    return match_lines(source, lines, words), words
 
 
 @app.post("/align", dependencies=[Depends(reserve_alignment)])
@@ -312,7 +366,7 @@ def align_lyrics(audio: UploadFile = File(...), query: str = Form(""),
                  quick: Annotated[bool, Form()] = False):
     started = monotonic()
     logger.info("Alignment request received; MP3 upload parsed")
-    duration_difference = None
+    duration = duration_difference = None
     if lrc is not None:
         try:
             source = lrc.file.read().decode("utf-8-sig")
@@ -330,7 +384,10 @@ def align_lyrics(audio: UploadFile = File(...), query: str = Form(""),
     mismatch = duration_difference is not None and duration_difference > 2
     model = get_model()
     try:
-        result, stopped_early = sync_recording(model, audio.file, source, lines, quick and not mismatch)
+        result, words = sync_recording(model, audio.file, source, lines, quick and not mismatch)
+        stopped_early = words is None
+        if duration is not None and not stopped_early and not mismatch:
+            result, duration_difference = compare_timing(query, duration, lines, result, words, duration_difference)
     except NoPhraseMatch as exc:
         if not allow_tentative:
             raise HTTPException(422, str(exc)) from exc

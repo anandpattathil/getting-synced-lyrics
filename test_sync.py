@@ -150,6 +150,57 @@ class MatchingTests(unittest.TestCase):
 
 
 class ApiTests(unittest.TestCase):
+    def test_uneven_timing_rechecks_shared_phrases_without_another_scan(self):
+        query = "Daylight (Home Again) [The Official 2020 Cup (TM) Song] (feat. Guest) Singer/Guest"
+        # A single shift cannot correct alternating early and late timestamps.
+        uneven = "\n".join(f"[00:{time + i % 2:02}.{'20' if i % 2 else '00'}]{phrase}"
+                           for i, (time, phrase) in enumerate(zip(TIMES, PHRASES)))
+        original = {"duration": 60, "syncedLyrics": uneven}
+        alternative = {"duration": 61, "syncedLyrics": lyrics()}
+        with patch.object(main, "recording_duration", return_value=60), \
+                patch.object(main, "get_model"), \
+                patch.object(main, "transcribe", return_value=(transcript([2] * 6), None)) as scan, \
+                patch.object(main, "catalog_search", side_effect=[[original], [alternative]]) as search:
+            audio = UploadFile(filename="track.mp3", file=io.BytesIO())
+            result = main.align_lyrics(audio, query, None, True, True)
+            self.assertEqual(result.headers["X-Timing-Shift-Ms"], "2000")
+            self.assertEqual(result.headers["X-Duration-Difference-Seconds"], "1.00")
+            self.assertEqual(result.body.decode(), estimate_alignment(lyrics(), transcript([2] * 6)).text)
+            self.assertEqual([call.args[0] for call in search.call_args_list],
+                             [{"q": query}, {"q": "Daylight (Home Again) Singer Guest"}])
+            scan.assert_called_once()
+
+    def test_alternate_catalog_timing_is_optional_and_must_be_better(self):
+        query = "Daylight [Official Music Video] Singer"
+        words = transcript([2, 3.2] * 3)
+        original = {"duration": 60, "syncedLyrics": lyrics()}
+        exact = "\n".join(f"[00:{time + i % 2:02}.{'20' if i % 2 else '00'}]{phrase}"
+                          for i, (time, phrase) in enumerate(zip(TIMES, PHRASES)))
+        for other in ([], HTTPException(502), [{"duration": 60, "syncedLyrics": "[00:01.00]"}],
+                      [{"duration": 60, "syncedLyrics": lyrics() + "\n[ar:Equal]"}],
+                      [{"duration": 66, "syncedLyrics": exact}],
+                      [{"duration": 60, "syncedLyrics": "\n".join(exact.splitlines()[:3])}]):
+            with self.subTest(other=other), patch.object(main, "recording_duration", return_value=60), \
+                    patch.object(main, "get_model"), patch.object(main, "transcribe", return_value=(words, None)), \
+                    patch.object(main, "catalog_search", side_effect=[[original], other]) as search:
+                audio = UploadFile(filename="track.mp3", file=io.BytesIO())
+                result = main.align_lyrics(audio, query, None, True, False)
+                self.assertEqual(search.call_count, 2)
+                self.assertEqual(result.body.decode(), estimate_alignment(lyrics(), words).text)
+
+    def test_no_extra_search_for_good_timing_simple_titles_or_supplied_lrc(self):
+        tagged = "Daylight [Official Audio] Singer"
+        for title, shifts, supplied in [(tagged, [2] * 6, False), ("Daylight (Live) Singer", [2, 3.2] * 3, False),
+                                        (tagged, [2, 3.2] * 3, True)]:
+            with self.subTest(title=title), patch.object(main, "recording_duration", return_value=60), \
+                    patch.object(main, "get_model"), \
+                    patch.object(main, "transcribe", return_value=(transcript(shifts), None)), \
+                    patch.object(main, "catalog_search", return_value=[{"duration": 60, "syncedLyrics": lyrics()}]) as search:
+                audio = UploadFile(filename="track.mp3", file=io.BytesIO())
+                lrc = UploadFile(filename="track.lrc", file=io.BytesIO(lyrics().encode())) if supplied else None
+                main.align_lyrics(audio, title, lrc, True, False)
+                self.assertEqual(search.call_count, 0 if supplied else 1)
+
     def test_unmatched_recording_keeps_timed_text_only_with_opt_in(self):
         source = "[offset:125]\n" + lyrics()
         with patch.object(main, "recording_duration", return_value=60), \
@@ -271,8 +322,8 @@ class ApiTests(unittest.TestCase):
 
         with patch.object(main, "transcribe", side_effect=recognize), \
                 patch.object(main, "decode_recording", return_value=range(180 * main.SAMPLE_RATE)):
-            result, quick = main.sync_recording(None, None, source, main.lyric_lines(source), True)
-        self.assertTrue(quick)
+            result, words = main.sync_recording(None, None, source, main.lyric_lines(source), True)
+        self.assertIsNone(words)
         self.assertEqual(result.shift_ms, 2000)
         self.assertEqual(len(set(calls)), 3)
 
