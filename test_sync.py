@@ -42,6 +42,29 @@ def finish(coroutine):
 
 
 class MatchingTests(unittest.TestCase):
+    def test_repeated_hook_alone_is_never_high_confidence(self):
+        stamps = [2, 13, 31, 54, 78]
+        rows = [f"[{i*3//60:02}:{i*3%60:02}.00]" +
+                ("test common marker phrase" if i in stamps else f"other line number {i}") for i in range(80)]
+        words = [(w, i*3 + 0.4 + j*0.1) for i in stamps
+                 for j, w in enumerate("test common marker phrase".split())]
+        result = estimate_alignment("\n".join(rows), words)
+        self.assertEqual(result.matched_lines, 5)
+        self.assertNotEqual(result.confidence, "high")
+
+    def test_consistent_drift_adjusts_line_and_word_clocks_but_jitter_does_not(self):
+        rows = [f"[{i//6:02}:{i%6*10:02}.00]<{i//6:02}:{i%6*10:02}.00>row{i} text sample{i}"
+                for i in range(13)]
+        for drift in (True, False):
+            words = [(w, i*10 + (0.2 + i*0.1 if drift else 0.2 + (i%2)*1.2) + j*0.1)
+                     for i in range(13) for j, w in enumerate(f"row{i} text sample{i}".split())]
+            result = estimate_alignment("\n".join(rows), words)
+            self.assertEqual(result.timing_kind, "drift" if drift else "constant")
+            if drift:
+                self.assertIn("[01:00.80]<01:00.80>", result.text)
+                self.assertIn("[02:01.40]<02:01.40>", result.text)
+                self.assertEqual(result.confidence, "low")
+
     def test_separate_sections_correct_sustained_timing_changes(self):
         rows = [f"[{minute:02d}:{i * 5:02d}.00]section{minute} row{i} marker{minute}{i} three distinct words"
                 for minute in (0, 1) for i in range(4)]
@@ -150,6 +173,25 @@ class MatchingTests(unittest.TestCase):
 
 
 class ApiTests(unittest.TestCase):
+    def test_language_hint_and_auto_detect(self):
+        self.assertEqual(main.lyric_language([(1, ("മലയാളം" * 30,))]), "ml")
+        self.assertIsNone(main.lyric_language(main.lyric_lines(lyrics())))
+        for hint,expected in (("mixed",None),("es","es")):
+            with patch.object(main,"transcribe",return_value=(transcript([1]*6),None)) as scan:
+                main.sync_recording(None,None,lyrics(),main.lyric_lines(lyrics()),False,hint)
+                self.assertEqual(scan.call_args.kwargs["language"], expected)
+
+    def test_direct_and_partial_matches_are_distinct_in_editor(self):
+        words = transcript([0.4] * 6)
+        words[0] = ("mistaken", words[0][1])
+        with patch.object(main, "get_model"), patch.object(main, "transcribe", return_value=(words, None)):
+            result = main.align_lyrics(UploadFile(filename="a", file=io.BytesIO()), "",
+                                       UploadFile(file=io.BytesIO(lyrics().encode())), True)
+        self.assertEqual(result.headers["X-Line-Count"], "6")
+        self.assertEqual(result.headers["X-Direct-Starts"], "5")
+        self.assertIn("5400p", result.headers["X-Line-Matches"])
+        self.assertIn("15400d", result.headers["X-Line-Matches"])
+
     def test_uneven_timing_rechecks_shared_phrases_without_another_scan(self):
         query = "Daylight (Home Again) [The Official 2020 Cup (TM) Song] (feat. Guest) Singer/Guest"
         # A single shift cannot correct alternating early and late timestamps.

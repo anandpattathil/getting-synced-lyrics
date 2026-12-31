@@ -54,7 +54,7 @@ def reserve_alignment():
 @app.get("/")
 def home():
     return {"status": "Lyrics API is live. Go to /docs to test endpoints.",
-            "revision": "catalog-timing-v9"}
+            "revision": "studio-v10"}
 
 
 def search_queries(query):
@@ -307,18 +307,36 @@ def extra_window(starts, groups, duration):
     return min(candidates, key=lambda start: abs(start - weak), default=None)
 
 
-def sync_recording(model, file, source, lines, quick):
+LANGUAGES = ("en", "es", "fr", "de", "pt", "it", "hi", "ta", "te", "ml", "kn", "bn",
+             "mr", "ur", "ja", "ko", "zh", "ar", "ru", "id", "tr")
+
+
+def lyric_language(lines):
+    # Hints only for strongly represented, distinctive scripts. Latin text,
+    # mixed scripts and ambiguous alphabets still use speech detection.
+    scripts = (("ml", 0x0D00, 0x0D7F), ("ta", 0x0B80, 0x0BFF), ("te", 0x0C00, 0x0C7F),
+               ("kn", 0x0C80, 0x0CFF), ("ko", 0xAC00, 0xD7AF), ("ja", 0x3040, 0x30FF))
+    letters = [ord(c) for _, phrase in lines[:100] for word in phrase for c in word if c.isalpha()]
+    if len(letters) >= 30:
+        for code, low, high in scripts:
+            if sum(low <= c <= high for c in letters) >= .8 * len(letters):
+                return code
+    return None
+
+
+def sync_recording(model, file, source, lines, quick, hint=""):
     """Return the alignment and reusable words, or None for an early stop."""
     starts = sample_starts(lines) if quick else None
+    fixed = None if hint == "mixed" else (hint or lyric_language(lines))
     if not starts:
-        words, _ = transcribe(model, file)
+        words, _ = transcribe(model, file, language=fixed)
         return match_lines(source, lines, words), words
 
     # Decode once. On an uncertain result, fill only the gaps between clips.
     audio = decode_recording(file)
     duration = len(audio) / SAMPLE_RATE
     if duration < 100 or starts[1] + 15 > duration:
-        words, _ = transcribe(model, audio)
+        words, _ = transcribe(model, audio, language=fixed)
         return match_lines(source, lines, words), words
 
     def clip(start, end, language):
@@ -327,7 +345,7 @@ def sync_recording(model, file, source, lines, quick):
 
     sections = {}
     groups = []
-    language = None
+    language = fixed
     for index in range(3):
         if index == 2:
             start = extra_window(starts, groups, duration) if duration >= 135 else None
@@ -339,7 +357,7 @@ def sync_recording(model, file, source, lines, quick):
         sections[start] = section
         # Match independently so a phrase cannot span the gap between clips.
         groups.append(candidate_votes(lines, section))
-        if info.language_probability >= 0.7:
+        if not hint and not fixed and info.language_probability >= 0.8 and any(v.onset for v in groups[-1]):
             language = info.language
         if len(sections) >= 2:
             result = sampled_result(source, lines, groups)
@@ -363,13 +381,18 @@ def sync_recording(model, file, source, lines, quick):
 @app.post("/align", dependencies=[Depends(reserve_alignment)])
 def align_lyrics(audio: UploadFile = File(...), query: str = Form(""),
                  lrc: UploadFile = File(None), allow_tentative: bool = Form(False),
-                 quick: Annotated[bool, Form()] = False):
+                 quick: Annotated[bool, Form()] = False, language: Annotated[str, Form()] = ""):
     started = monotonic()
     logger.info("Alignment request received; MP3 upload parsed")
     duration = duration_difference = None
+    if language and language != "mixed" and language not in LANGUAGES:
+        raise HTTPException(422, "Choose a supported language or Auto.")
     if lrc is not None:
         try:
-            source = lrc.file.read().decode("utf-8-sig")
+            data = lrc.file.read(4 * 1024 * 1024 + 1)
+            if len(data) > 4 * 1024 * 1024:
+                raise HTTPException(413, "Choose an LRC under 4 MB.")
+            source = data.decode("utf-8-sig")
         except UnicodeDecodeError as exc:
             raise HTTPException(422, "Save the LRC file as UTF-8 and try again.") from exc
     elif query.strip():
@@ -384,7 +407,7 @@ def align_lyrics(audio: UploadFile = File(...), query: str = Form(""),
     mismatch = duration_difference is not None and duration_difference > 2
     model = get_model()
     try:
-        result, words = sync_recording(model, audio.file, source, lines, quick and not mismatch)
+        result, words = sync_recording(model, audio.file, source, lines, quick and not mismatch, language)
         stopped_early = words is None
         if duration is not None and not stopped_early and not mismatch:
             result, duration_difference = compare_timing(query, duration, lines, result, words, duration_difference)
@@ -418,7 +441,15 @@ def align_lyrics(audio: UploadFile = File(...), query: str = Form(""),
                 monotonic() - started, result.shift_ms, result.matched_lines, result.confidence)
     if result.confidence != "high" and not allow_tentative:
         raise HTTPException(409, "A tentative offset was found. Update the app to review and save it.")
+    # Bound header size on long tracks. Only corrected clocks and d/p flags
+    # leave the matcher, never the speech transcript.
+    marks = result.line_matches
+    visible = marks if len(marks) <= 180 else [marks[round(i*(len(marks)-1)/179)] for i in range(180)]
     return download(result.text, name, "lrc", {
+        "X-Line-Count": str(len(lyric_lines(result.text))),
+        "X-Direct-Starts": str(sum(d for _, d in marks)),
+        "X-Line-Matches": ",".join(f"{t}{'d' if direct else 'p'}" for t, direct in visible),
+        "X-Timing-Kind": result.timing_kind,
         "X-Timing-Shift-Ms": str(result.shift_ms), "X-Matched-Lines": str(result.matched_lines),
         "X-Candidate-Lines": str(result.candidate_lines), "X-Alignment-Confidence": result.confidence,
         "X-Offset-Spread-Ms": str(result.spread_ms),

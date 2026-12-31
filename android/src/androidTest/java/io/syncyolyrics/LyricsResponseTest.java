@@ -1,5 +1,9 @@
 package io.syncyolyrics;
 
+import static org.junit.Assert.*;
+
+import static java.nio.charset.StandardCharsets.UTF_8;
+
 import org.junit.Test;
 
 import java.io.ByteArrayInputStream;
@@ -8,15 +12,28 @@ import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 
-import static java.nio.charset.StandardCharsets.UTF_8;
-import static org.junit.Assert.*;
-
 public class LyricsResponseTest {
+    @Test
+    public void versionsAreRankedAndPreserveFileNames() throws Exception {
+        byte[] data =
+                ("[{\"duration\":240,\"syncedLyrics\":\"[00:01]other\"},"
+                     + "{\"duration\":215,\"artistName\":\"Example\",\"trackName\":\"Sample\","
+                     + "\"syncedLyrics\":\"[00:02]best\"}]")
+                        .getBytes(UTF_8);
+        java.util.List<CatalogMatch> versions = CatalogMatch.rank(data, "Sample Example", 215000);
+        assertEquals(2, versions.size());
+        assertTrue(versions.get(0).description().contains("Sample Example"));
+        assertEquals("Test [Live] (1)", LyricsClient.audioStem("Test [Live] (1).mp3.mpeg"));
+        assertEquals("audio.song", LyricsClient.audioStem("audio.song.flac"));
+    }
+
     @Test
     public void respectsBothRetryAfterFormatsAndMissingHeader() throws Exception {
         assertEquals(60000, LyricsClient.RateLimit.retryDelayMs(response(429, "text/html", null)));
         assertEquals(120000, LyricsClient.RateLimit.retryDelayMs(retryAfter("120")));
-        assertEquals(90000, LyricsClient.RateLimit.retryDelayMs(retryAfter("Wed, 21 Oct 2015 07:29:30 GMT")));
+        assertEquals(
+                90000,
+                LyricsClient.RateLimit.retryDelayMs(retryAfter("Wed, 21 Oct 2015 07:29:30 GMT")));
     }
 
     private static HttpURLConnection retryAfter(String delay) throws IOException {

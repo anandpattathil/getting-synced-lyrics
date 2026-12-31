@@ -1,5 +1,23 @@
 # SyncYoLyrics
 
+## Android 1.5 · Timing studio
+
+Choose audio, then **Open LRC → Open offline editor** to work without uploading. An LRC also works on its own for manual adjustment. You can select MP3 (including .mp3.mpeg), M4A, FLAC, WAV, Ogg, Opus or AAC files. Local playback depends on the phone's decoder. The app can use tags or suggest a search from the filename.
+
+**Compare versions** shows up to five timed LRCLIB entries with their duration, artist, album and first timestamp. Choose one to preview and save it or sync against that specific version. Compare sends only the search text. **Sync lyrics** sends the recording to the server. Set a singing language from the top bar, leave Auto on, or choose Multilingual to let Quick identify languages separately in different clips.
+
+Turn on **Review before saving** to stay on the result screen, or dismiss the usual save picker and tap **Preview & edit timing**. The editor plays the selected local audio. Tap a row for a two-second lead-in. Direct marks indicate a detected first word, partial marks indicate that the beginning was uncertain. On very long tracks the server includes at most 180 marks.
+
+* **Constant delay** — Choose Song. If lyrics appear late, tap Earlier. If they appear early, tap Later. Tap the step button to cycle between 50, 100, 500 and 1000 ms.
+* **Calibration** — In Song mode, replay a line and tap **Tap start** on the first word. Repeat near the middle and end. **Check taps** offers the median shift and, for separated samples, a gradual blend between the first and last sample.
+* **One line or verse** — Tap a line, then change Song to Selected line. Tap the first word as it plays to mark it and advance to the next line. For a verse, long-press its last row after selecting the first. You can also adjust all remaining lines. Edits that would reverse the line order are rejected.
+* **Word timing** — Select an ordinary, single-timestamp line without word tags. Choose **Tap each word in this line** and tap once per word during playback. The editor writes enhanced LRC word times and highlights timed words. Playback support in other players varies.
+* **Apply** returns to the result panel. Choose **Save as…** to export. **Use audio filename** suggests the recording's basename for players that pair matching files. Original files remain unchanged unless you replace a file in the system picker.
+
+**History** holds the 12 most recent results privately on the device, including edited versions. To replay a past result, select the corresponding audio first. Clear history to remove these copies and the in-memory caches. A repeated sync with the same recording, lyrics or query, language and mode can reuse the latest successful scan for ten minutes. No recording is stored in History.
+
+**Batch** queues 1–10 audio files. Confirm before any upload. The service processes them sequentially using each file's tags or filename and keeps results in History. With Auto-save on, it also exports to Downloads/SyncYoLyrics. Otherwise, open individual results in History and choose a destination. Cancel from the progress screen or notification to stop the local transfer and skip remaining songs. A server that already received audio may still finish its scan.
+
 Enter the song title and artist and choose **Find lyrics** to download timed lyrics. Choose a folder and filename in the save dialog. On Android, both **Find lyrics** and **Sync lyrics** ask where to save by default. If you switch apps, tap the completion notification or reopen the app to choose a location. Canceling leaves **Save as…** available until you change the inputs, reset or start another request. Turn on **Auto-save** to save future results directly in **Downloads/SyncYoLyrics**. The app remembers the switch.
 
 ## Correct a song's timing
@@ -26,7 +44,9 @@ Install the server and app dependencies with `python -m pip install -r requireme
 
 The Android workflow runs on pushes to `main` or manually under **Actions → Build Android APK → Run workflow**. Download **app-release** from the completed run and extract `SyncYoLyrics.apk`. This native Android app uses the system file picker and streams uploads. It installs separately from the older Flet build. Each GitHub runner uses a temporary signing key, so future builds may require removing a previous native test build before installing. Saved LRC files stay in the folder you chose.
 
-To build locally, run `gradle assembleRelease` from `android/` with Gradle 8.9, JDK 17 and Android SDK 35. The Android app supports Android 6 and newer. The desktop interface runs from `mobile/main.py`. Check the server's home page for revision `catalog-timing-v9`. Older clients request a full scan.
+To build locally, run `gradle assembleRelease` from `android/` with Gradle 8.9, JDK 17 and Android SDK 35. The Android app supports Android 6 and newer. The desktop interface runs from `mobile/main.py`. Check the server's home page for revision `studio-v10`. Older clients request a full scan.
+
+The full matcher now requires independent phrases for high confidence. It looks for gradual drift or a sustained change between verses when direct starts span enough of the song. These changes are flagged for review. With Auto selected, strongly represented scripts can provide a language hint. Low-confidence or unmatched samples cannot lock the language for later clips. The studio and batch controls are Android features. Automatic speech recognition still runs on the server.
 
 ## Run the alignment server
 

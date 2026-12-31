@@ -58,6 +58,8 @@ class AlignmentResult:
     unique_matches: int = 0
     section_shifts: tuple = ()
     close_phrases: frozenset = frozenset()
+    timing_kind: str = "constant"
+    line_matches: tuple = ()
 
 
 def lyric_lines(lrc):
@@ -186,6 +188,41 @@ def section_shifts(votes, shift):
     return tuple(sections) if max(shifts) - min(shifts) >= 650 else ()
 
 
+def sustained_change(direct, track_span):
+    """Fit a ramp or a single cut, only with independent starts and little residual noise."""
+    points = sorted((v.stamp, v.delta) for v in direct if len(v.phrase) >= 3 and v.score >= .8)
+    if len(points) < 9 or len({v.phrase for v in direct if len(v.phrase) >= 3}) < 7:
+        return (), "constant"
+    start, end = points[0][0], points[-1][0]
+    if end - start < max(60000, track_span * .55):
+        return (), "constant"
+    third = len(points) // 3
+    first, last = points[:third], points[-third:]
+    def center(group):
+        return median(t for t, _ in group), median(d for _, d in group)
+    t1, a = center(first)
+    t2, b = center(last)
+    if abs(b - a) < 400:
+        return (), "constant"
+    # For an edit between verses, require stable timing on both sides of the cut.
+    left = [i for i, (_, d) in enumerate(points) if abs(d - a) < 180]
+    right = [i for i, (_, d) in enumerate(points) if abs(d - b) < 180]
+    if (abs(b - a) >= 650 and min(len(left), len(right)) >= 4
+            and len(left) + len(right) >= .9 * len(points) and left[-1] < right[0]):
+        before, after = points[left[-1]][0], points[right[0]][0]
+        if after - before > 2 * abs(b - a):
+            return ((start, before, round(a)), (after, end, round(b))), "sections"
+    slope = (b - a) / (t2 - t1)
+    if abs(slope) > .025 or abs(slope * (end - start)) < 600:
+        return (), "constant"
+    intercept = median(d - slope * (t - start) for t, d in points)
+    errors = [abs(d - intercept - slope * (t - start)) for t, d in points]
+    if median(errors) > 100 or sum(e <= 200 for e in errors) < .85 * len(points):
+        return (), "constant"
+    return ((start, start, round(intercept)),
+            (end, end, round(intercept + slope * (end - start)))), "drift"
+
+
 def local_shift(stamp, sections):
     """Keep the correction steady inside a section and blend across gaps."""
     previous_end, previous_shift = sections[0][1:]
@@ -241,22 +278,31 @@ def match_votes(lrc, lines, offsets, sampled=False):
     onsets = sum(vote.onset for vote in winning)
     single_words_only = len(winning[0].phrase) == 1
     confidence = "low"
-    if not single_words_only and len(winning) >= 3 and support >= 0.6 and competing < len(winning) * 0.75:
+    distinct_starts = {v.phrase for v in direct if len(v.phrase) >= 3}
+    if (not single_words_only and len(winning) >= 3 and support >= 0.6
+            and len({v.phrase for v in winning}) >= 3 and competing < len(winning) * 0.75):
         confidence = "medium"
-        if (len(winning) >= 5 and onsets >= 3 and support >= 0.7
+        if (len(winning) >= 5 and onsets >= 3 and len(distinct_starts) >= 4 and support >= 0.7
                 and coverage >= 0.4 and spread <= 1000):
             confidence = "high"
 
     sections = ()
+    kind = "constant"
     if not sampled and competing < len(winning) * 0.75 and spread >= 650:
         sections = section_shifts(offsets, shift)
         if sections:
+            kind = "sections"
+        else:
+            sections, kind = sustained_change(direct, max(track_times) - min(track_times))
+        if sections:
             confidence = "low"
 
-    def shifted(match):
-        stamp = milliseconds(match)
+    def corrected_time(stamp):
         delta = local_shift(stamp, sections) if sections else shift
-        ms = max(0, stamp + delta)
+        return max(0, stamp + delta)
+
+    def shifted(match):
+        ms = corrected_time(milliseconds(match))
         minute, ms = divmod(ms, 60000)
         second, ms = divmod(ms, 1000)
         fraction = f"{ms:03d}" if ms % 10 else f"{ms // 10:02d}"
@@ -282,8 +328,9 @@ def match_votes(lrc, lines, offsets, sampled=False):
     # Use the raw shift here, before accounting for the player's offset tag.
     close_phrases = frozenset(v.phrase for v in direct
                               if len(v.phrase) >= 3 and abs(v.delta - shift) <= 450)
+    matches = tuple(sorted((corrected_time(v.stamp), v.onset) for v in winning))
     return AlignmentResult(result, reported_shift, len(winning), candidate_lines, confidence,
-                           spread, coverage, len(unique_matches), sections, close_phrases)
+                           spread, coverage, len(unique_matches), sections, close_phrases, kind, matches)
 
 
 def phrase_similarity(phrase, stream, start):

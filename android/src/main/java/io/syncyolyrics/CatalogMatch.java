@@ -1,5 +1,7 @@
 package io.syncyolyrics;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
+
 import android.os.SystemClock;
 
 import org.json.JSONArray;
@@ -19,22 +21,25 @@ import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-import static java.nio.charset.StandardCharsets.UTF_8;
-
 /** One timed LRCLIB entry, selected using the server's two-second tolerance. */
 final class CatalogMatch {
-    private static final Pattern TIMESTAMP = Pattern.compile("\\[\\d+:[0-5]\\d(?:[.:]\\d{1,3})?\\]");
+    private static final Pattern TIMESTAMP =
+            Pattern.compile("\\[\\d+:[0-5]\\d(?:[.:]\\d{1,3})?\\]");
     private final long fetchedAt = SystemClock.elapsedRealtime();
     private final String query;
     private final long durationMs;
     private final String track;
     private final byte[] content;
     private final double difference;
+    private final String album;
+    private final int seconds;
 
     private CatalogMatch(String query, long durationMs, JSONObject entry, double difference) {
         this.query = query;
         this.durationMs = durationMs;
         this.difference = difference;
+        seconds = entry.optInt("duration", 0);
+        album = entry.optString("albumName", "");
         track = (entry.optString("trackName") + " " + entry.optString("artistName")).trim();
         content = entry.optString("syncedLyrics").getBytes(UTF_8);
     }
@@ -51,9 +56,14 @@ final class CatalogMatch {
     static List<String> searchParams(String query) throws UnsupportedEncodingException {
         List<String> searches = new ArrayList<>();
         searches.add("q=" + URLEncoder.encode(query, "UTF-8"));
-        String clean = query.replaceFirst("(?i)\\.(?:mp3(?:\\.mpeg)?|lrc)$", "")
-                .replaceAll("(?i)[(\\[]\\s*(?:official\\s+)?(?:audio|music video|video|lyrics?|lyric video)\\s*[)\\]]", " ")
-                .replaceAll("\\s+", " ").trim();
+        String clean =
+                query.replaceFirst("(?i)\\.(?:mp3(?:\\.mpeg)?|lrc)$", "")
+                        .replaceAll(
+                                "(?i)[(\\[]\\s*(?:official\\s+)?(?:audio|music"
+                                    + " video|video|lyrics?|lyric video)\\s*[)\\]]",
+                                " ")
+                        .replaceAll("\\s+", " ")
+                        .trim();
         if (!clean.isEmpty() && !clean.equals(query)) {
             searches.add("q=" + URLEncoder.encode(clean, "UTF-8"));
         }
@@ -72,6 +82,28 @@ final class CatalogMatch {
     }
 
     static CatalogMatch select(byte[] response, String query, long durationMs) throws IOException {
+        List<CatalogMatch> ranked = rank(response, query, durationMs);
+        return ranked.isEmpty() ? null : ranked.get(0);
+    }
+
+    String description() {
+        Matcher m = TIMESTAMP.matcher(new String(content, UTF_8));
+        String duration =
+                seconds > 0
+                        ? String.format(Locale.ROOT, "%d:%02d", seconds / 60, seconds % 60)
+                        : "?";
+        return track
+                + (album.isEmpty() ? "" : "\n" + album)
+                + "\n"
+                + duration
+                + (Double.isInfinite(difference)
+                        ? ""
+                        : String.format(Locale.ROOT, " · %.2f s difference", difference))
+                + (m.find() ? " · First stamp " + m.group() : "");
+    }
+
+    static List<CatalogMatch> rank(byte[] response, String query, long durationMs)
+            throws IOException {
         JSONArray entries;
         try {
             entries = new JSONArray(new String(response, UTF_8));
@@ -79,9 +111,8 @@ final class CatalogMatch {
             throw new IOException("Could not read results from LRCLIB.", error);
         }
         Set<String> wanted = words(query);
-        JSONObject best = null;
-        double bestDifference = Double.POSITIVE_INFINITY;
-        int bestOverlap = -1;
+        List<CatalogMatch> ranked = new ArrayList<>();
+        List<Integer> scores = new ArrayList<>();
         for (int i = 0; i < entries.length(); i++) {
             JSONObject entry = entries.optJSONObject(i);
             if (entry == null || !(entry.opt("syncedLyrics") instanceof String)
@@ -89,20 +120,32 @@ final class CatalogMatch {
             double seconds = entry.optDouble("duration", 0);
             double difference = durationMs > 0 && seconds > 0
                     ? Math.abs(seconds - durationMs / 1000.0) : Double.POSITIVE_INFINITY;
-            Set<String> found = words(entry.optString("trackName") + " " + entry.optString("artistName"));
+            Set<String> found =
+                    words(entry.optString("trackName") + " " + entry.optString("artistName"));
             found.retainAll(wanted);
             int overlap = found.size();
             // Prefer title and artist when several versions are close in length.
-            int distanceOrder = Double.compare(Math.max(2, difference), Math.max(2, bestDifference));
-            if (distanceOrder < 0 || (distanceOrder == 0 && (overlap > bestOverlap
-                    || (overlap == bestOverlap && difference < bestDifference)))) {
-                best = entry;
-                bestDifference = difference;
-                bestOverlap = overlap;
+            int pos = 0;
+            while (pos < ranked.size()) {
+                double prior = ranked.get(pos).difference;
+                int order = Double.compare(Math.max(2, difference), Math.max(2, prior));
+                if (order < 0
+                        || (order == 0
+                                && (overlap > scores.get(pos)
+                                        || (overlap == scores.get(pos) && difference < prior))))
+                    break;
+                pos++;
+            }
+            if (pos < 5) {
+                ranked.add(pos, new CatalogMatch(query, durationMs, entry, difference));
+                scores.add(pos, overlap);
+                if (ranked.size() > 5) {
+                    ranked.remove(5);
+                    scores.remove(5);
+                }
             }
         }
-        if (best == null) return null;
-        return new CatalogMatch(query, durationMs, best, bestDifference);
+        return ranked;
     }
 
     LyricsClient.Result result(String base, String syncFailure) {

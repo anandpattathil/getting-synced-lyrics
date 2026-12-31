@@ -29,23 +29,32 @@ final class LrcStorage {
 
     // Keep the latest unsaved result across process death without retaining the recording.
     static boolean keepForRetry(Context context, LyricsClient.Result result) {
-        try (DataOutputStream out = new DataOutputStream(
-                context.openFileOutput(RETRY_FILE, Context.MODE_PRIVATE))) {
+        return write(context, RETRY_FILE, result);
+    }
+
+    private static boolean write(Context context, String key, LyricsClient.Result result) {
+        try (DataOutputStream out =
+                new DataOutputStream(context.openFileOutput(key, Context.MODE_PRIVATE))) {
             out.writeUTF(result.filename);
             out.writeUTF(result.title);
             out.writeUTF(result.detail);
             out.writeBoolean(result.tentative);
             out.writeInt(result.content.length);
             out.write(result.content);
+            out.writeUTF(result.marks);
             return true;
         } catch (IOException | SecurityException failure) {
-            discardRetry(context);
+            context.deleteFile(key);
             return false;
         }
     }
 
     static LyricsClient.Result readRetry(Context context) throws IOException {
-        try (DataInputStream in = new DataInputStream(context.openFileInput(RETRY_FILE))) {
+        return read(context, RETRY_FILE);
+    }
+
+    static LyricsClient.Result read(Context context, String key) throws IOException {
+        try (DataInputStream in = new DataInputStream(context.openFileInput(key))) {
             String filename = in.readUTF();
             String title = in.readUTF();
             String detail = in.readUTF();
@@ -54,14 +63,43 @@ final class LrcStorage {
             if (length <= 0 || length > 4 * 1024 * 1024) throw new IOException();
             byte[] content = new byte[length];
             in.readFully(content);
-            return new LyricsClient.Result(content, title, detail, tentative, filename);
+            String marks = in.available() > 0 ? in.readUTF() : "";
+            return new LyricsClient.Result(content, title, detail, tentative, filename, marks);
         } catch (IOException | SecurityException failure) {
-            throw new IOException("Could not restore the LRC. Run the search or sync again.", failure);
+            throw new IOException(
+                    "Could not restore the LRC. Run the search or sync again.", failure);
         }
     }
 
     static void discardRetry(Context context) {
         context.deleteFile(RETRY_FILE);
+    }
+
+    static synchronized java.util.List<String> history(Context context) {
+        java.util.List<String> ids = new java.util.ArrayList<>();
+        for (String name : context.fileList()) if (name.startsWith("recent-")) ids.add(name);
+        java.util.Collections.sort(ids, java.util.Collections.reverseOrder());
+        return ids;
+    }
+
+    static synchronized boolean remember(Context context, LyricsClient.Result result) {
+        String key = "recent-" + System.currentTimeMillis() + "-" + System.nanoTime();
+        if (!write(context, key, result)) return false;
+        java.util.List<String> ids = history(context);
+        for (int i = 12; i < ids.size(); i++) context.deleteFile(ids.get(i));
+        return true;
+    }
+
+    static synchronized String summary(Context context, String id) throws IOException {
+        try (DataInputStream in = new DataInputStream(context.openFileInput(id))) {
+            return in.readUTF() + "\n" + in.readUTF();
+        }
+    }
+
+    static synchronized void clearHistory(Context context) {
+        for (String id : history(context)) context.deleteFile(id);
+        LyricsClient.clearCache();
+        SyncService.clearCache();
     }
 
     static String save(ContentResolver resolver, LyricsClient.Result result) throws IOException {
@@ -70,7 +108,8 @@ final class LrcStorage {
         ContentValues values = new ContentValues();
         values.put(MediaStore.Downloads.DISPLAY_NAME, result.filename);
         values.put(MediaStore.Downloads.MIME_TYPE, mimeType());
-        values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/" + FOLDER);
+        values.put(
+                MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/" + FOLDER);
         values.put(MediaStore.Downloads.IS_PENDING, 1);
         Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
         if (uri == null) throw new IOException("Could not create the LRC.");
@@ -102,7 +141,8 @@ final class LrcStorage {
     private static String saveLegacy(LyricsClient.Result result) throws IOException {
         File directory = new File(Environment.getExternalStoragePublicDirectory(
                 Environment.DIRECTORY_DOWNLOADS), FOLDER);
-        if (!directory.isDirectory() && !directory.mkdirs()) throw new IOException("Downloads unavailable.");
+        if (!directory.isDirectory() && !directory.mkdirs())
+            throw new IOException("Downloads unavailable.");
         File file = new File(directory, result.filename);
         String stem = result.filename.substring(0, result.filename.length() - 4);
         for (int copy = 1; !file.createNewFile(); copy++) {
